@@ -1,17 +1,10 @@
-"""Your agent. You may change everything in this file.
+"""Hybrid V4: technique-specific phased testing agent.
 
-The harness calls solve(task, model, env) once per project:
-- task: what the project is, where its workspace is, your tools' help text and the limits
-  (see testagent/run.py, class Task).
-- model: the course model with the project's token budget. Call model.query(messages) as often as
-  you like; it raises LimitsExceeded when the budget is used up. It is the only model you may use.
-- env: a shell in the workspace. env.execute({"command": "ls"}) runs a command there.
+Each testing phase uses a fresh conversation while sharing
+the course model, token budget and target project workspace.
 
-Write your new tests into tests_new/ in the workspace. Whatever is there when solve() returns is kept.
-
-The starter agent below is plain mini-swe-agent: one loop with one prompt. Replace it with whatever
-design you like (several phases, several conversations, your own loop), as long as every model call
-goes through `model`.
+The final phase independently reviews generated test oracles.
+Automatic quality control runs throughout execution.
 """
 
 import json
@@ -22,204 +15,170 @@ import yaml
 from minisweagent.agents.default import DefaultAgent
 
 
-# Testing technique configuration
+# ============================================================
+# Configuration
+# ============================================================
+
 ENABLE_STATIC_ANALYSIS = True
 ENABLE_EP_BVA = True
 ENABLE_MODEL_BASED = True
 ENABLE_METAMORPHIC = True
+ENABLE_QUALITY_CONTROL = True
+ENABLE_ORACLE_REVIEW = True
 
-# Compact static analysis
 STATIC_ANALYSIS_TOP_K = 10
 
-# Compact EP/BVA
 EP_BVA_TOP_K = 5
 EP_BVA_MAX_CANDIDATES = 6
 
-# Compact state discovery
 STATE_MODEL_TOP_K = 3
 
-# Compact metamorphic analysis
 METAMORPHIC_TOP_K = 5
 METAMORPHIC_MAX_SOURCES = 6
 METAMORPHIC_MAX_CASES = 4
 
+# Smaller conversation windows for focused phases.
+MAX_CONTEXT_TURNS = 4
+MAX_OBSERVATION_CHARS = 3000
 
-def run_static_analysis(task, env) -> str:
-    """Run static analysis and return ranked testing targets."""
+INITIAL_EXPLORATION_LIMIT = 3
+PROGRESS_CHECK_INTERVAL = 2
 
-    if not ENABLE_STATIC_ANALYSIS:
-        return "Static analysis is disabled."
+QUALITY_FEEDBACK_MAX_CHARS = 2000
 
-    package = shlex.quote(str(task.package))
+# Phase-specific budget allocation.
+EP_BVA_BUDGET = 120000
+MODEL_BASED_BUDGET = 120000
+METAMORPHIC_BUDGET = 80000
+ORACLE_REVIEW_BUDGET = 60000
 
-    command = (
-        f"static_analysis {package} "
-        f"--summary --top {STATIC_ANALYSIS_TOP_K}"
-    )
+GLOBAL_TOKEN_RESERVE = 20000
+
+# Minimum estimated headroom before another request.
+MIN_REQUEST_HEADROOM = 8000
+
+# Limit initial deterministic analysis context.
+MAX_ANALYSIS_CHARS = 10000
+
+
+# ============================================================
+# Deterministic analysis helpers
+# ============================================================
+
+def execute_analysis(env, command, label):
+    """Execute a deterministic analysis tool."""
 
     try:
+
         result = env.execute({
-            "command": command
+            "command": command,
+            "timeout": 120
         })
 
         if result.get("returncode") != 0:
+
             return (
-                "Static analysis failed. "
-                "Continue with manual project exploration."
+                f"{label} failed. "
+                "Use focused specification exploration."
             )
 
-        output = json.loads(result["output"])
+        data = json.loads(result["output"])
 
-        return json.dumps(output, separators=(",", ":"))
-
-    except Exception as error:
-        return (
-            f"Static analysis unavailable: {error}. "
-            "Continue with manual project exploration."
+        content = json.dumps(
+            data,
+            separators=(",", ":")
         )
 
+        if len(content) > MAX_ANALYSIS_CHARS:
 
-def run_ep_bva(task, env) -> str:
-    """Generate targeted EP/BVA candidates."""
+            content = (
+                content[:MAX_ANALYSIS_CHARS]
+                + "\n[Analysis shortened. "
+                "Request focused results if needed.]"
+            )
 
-    if not ENABLE_EP_BVA:
-        return "EP/BVA is disabled."
+        return content
+
+    except Exception as error:
+
+        return f"{label} unavailable: {error}"
+
+
+def run_static_analysis(task, env):
+
+    if not ENABLE_STATIC_ANALYSIS:
+        return "Static analysis disabled."
 
     package = shlex.quote(str(task.package))
 
-    command = (
+    return execute_analysis(
+        env,
+        f"static_analysis {package} "
+        f"--summary --top {STATIC_ANALYSIS_TOP_K}",
+        "Static analysis"
+    )
+
+
+def run_ep_bva(task, env):
+
+    if not ENABLE_EP_BVA:
+        return "EP/BVA disabled."
+
+    package = shlex.quote(str(task.package))
+
+    return execute_analysis(
+        env,
         f"ep_bva --from-source {package} "
         f"--top {EP_BVA_TOP_K} "
         f"--summary "
-        f"--max-candidates {EP_BVA_MAX_CANDIDATES}"
+        f"--max-candidates {EP_BVA_MAX_CANDIDATES}",
+        "EP/BVA"
     )
 
-    try:
-        result = env.execute({
-            "command": command
-        })
 
-        if result.get("returncode") != 0:
-            return (
-                "EP/BVA analysis failed. "
-                "Continue with manual input analysis."
-            )
-
-        output = json.loads(result["output"])
-
-        return json.dumps(
-            output,
-            separators=(",", ":")
-        )
-
-    except Exception as error:
-        return (
-            f"EP/BVA unavailable: {error}. "
-            "Continue with manual input analysis."
-        )
-
-
-def run_state_model(task, env) -> str:
-    """Discover promising model-based testing targets."""
+def run_state_model(task, env):
 
     if not ENABLE_MODEL_BASED:
-        return "Model-based testing is disabled."
+        return "Model-based testing disabled."
 
     package = shlex.quote(str(task.package))
 
-    command = (
+    return execute_analysis(
+        env,
         f"state_model --from-source {package} "
-        f"--summary --top {STATE_MODEL_TOP_K}"
+        f"--summary --top {STATE_MODEL_TOP_K}",
+        "State model discovery"
     )
 
-    try:
 
-        result = env.execute({
-            "command": command
-        })
-
-        if result.get("returncode") != 0:
-            return (
-                "State model discovery failed. "
-                "Continue with other testing techniques."
-            )
-
-        output = json.loads(result["output"])
-
-        return json.dumps(
-            output,
-            separators=(",", ":")
-        )
-
-    except Exception as error:
-
-        return (
-            f"State model discovery unavailable: {error}. "
-            "Continue with other testing techniques."
-        )
-
-
-def run_metamorphic(task, env) -> str:
-    """Generate static-guided metamorphic testing candidates."""
+def run_metamorphic(task, env):
 
     if not ENABLE_METAMORPHIC:
-        return "Metamorphic testing is disabled."
+        return "Metamorphic testing disabled."
 
     package = shlex.quote(str(task.package))
 
-    command = (
+    return execute_analysis(
+        env,
         f"metamorphic --from-source {package} "
         f"--top {METAMORPHIC_TOP_K} "
         f"--max-sources {METAMORPHIC_MAX_SOURCES} "
         f"--max-cases {METAMORPHIC_MAX_CASES} "
-        f"--summary"
+        f"--summary",
+        "Metamorphic testing"
     )
 
-    try:
 
-        result = env.execute({
-            "command": command
-        })
-
-        if result.get("returncode") != 0:
-            return (
-                "Metamorphic analysis failed. "
-                "Continue with other testing techniques."
-            )
-
-        output = json.loads(result["output"])
-
-        return json.dumps(
-            output,
-            separators=(",", ":")
-        )
-
-    except Exception as error:
-
-        return (
-            f"Metamorphic analysis unavailable: {error}. "
-            "Continue with other testing techniques."
-        )
-
-# Agent execution control
-INITIAL_EXPLORATION_LIMIT = 4
-PROGRESS_CHECK_INTERVAL = 2
-
-# Conversation context management
-MAX_CONTEXT_TURNS = 6
-MAX_OBSERVATION_CHARS = 3000
-
-# Token budget management
-LOW_TOKEN_THRESHOLD = 80000
-CRITICAL_TOKEN_THRESHOLD = 30000
-
+# ============================================================
+# Context management
+# ============================================================
 
 def build_managed_context(
     messages,
     max_turns=MAX_CONTEXT_TURNS,
     max_observation_chars=MAX_OBSERVATION_CHARS
 ):
-    """Construct a bounded model context without changing the trajectory."""
+    """Preserve initial prompts and recent complete turns."""
 
     if max_turns < 1:
         raise ValueError("max_turns must be positive")
@@ -227,11 +186,8 @@ def build_managed_context(
     if max_observation_chars < 100:
         raise ValueError("Observation limit is too small")
 
-    # Preserve the original system and task prompts.
-    initial_messages = messages[:2]
+    initial = messages[:2]
 
-    # Locate assistant turns. Each turn may contain one or
-    # more tool calls followed by their observations.
     assistant_indices = [
         index
         for index, message in enumerate(messages)
@@ -239,24 +195,20 @@ def build_managed_context(
         and message.get("role") == "assistant"
     ]
 
-    # Retain complete recent interaction groups.
     if len(assistant_indices) > max_turns:
 
-        start_index = assistant_indices[-max_turns]
+        start = assistant_indices[-max_turns]
 
-        recent_messages = messages[start_index:]
+        recent = messages[start:]
 
     else:
 
-        recent_messages = messages[2:]
-
-    selected = initial_messages + recent_messages
+        recent = messages[2:]
 
     managed = []
 
-    for message in selected:
+    for message in initial + recent:
 
-        # Copy the message so the original is preserved.
         copied = dict(message)
 
         if copied.get("role") == "tool":
@@ -269,22 +221,21 @@ def build_managed_context(
             ):
 
                 marker = (
-                    "\n[Observation shortened by "
-                    "context manager. Re-read a focused "
-                    "section if necessary.]\n"
+                    "\n[Observation shortened. "
+                    "Use focused reads if needed.]\n"
                 )
 
                 available = (
                     max_observation_chars - len(marker)
                 )
 
-                head_size = available // 2
-                tail_size = available - head_size
+                head = available // 2
+                tail = available - head
 
                 copied["content"] = (
-                    content[:head_size]
+                    content[:head]
                     + marker
-                    + content[-tail_size:]
+                    + content[-tail:]
                 )
 
         managed.append(copied)
@@ -292,16 +243,16 @@ def build_managed_context(
     return managed
 
 
+# ============================================================
+# Quality control
+# ============================================================
 
-def count_generated_test_files(env, directory):
-    """Count generated pytest files without using the LLM."""
+def run_quality_gate(env, prune=False):
 
-    directory = shlex.quote(str(directory))
+    command = "quality_gate"
 
-    command = (
-        f"find {directory} -type f "
-        f"-name 'test_*.py' -print"
-    )
+    if prune:
+        command += " --prune"
 
     try:
 
@@ -310,35 +261,141 @@ def count_generated_test_files(env, directory):
         })
 
         if result.get("returncode") != 0:
-            return None
 
-        return len([
-            line
-            for line in result.get("output", "").splitlines()
-            if line.strip()
-        ])
+            return {
+                "error": result.get(
+                    "output",
+                    "Quality gate failed"
+                )
+            }
 
-    except Exception:
-        return None
+        return json.loads(result["output"])
+
+    except Exception as error:
+
+        return {
+            "error": str(error)
+        }
 
 
+def get_test_inventory(env):
+    """Return a compact inventory of existing test files."""
 
-class ControlledTestingAgent(DefaultAgent):
-    """Testing agent with managed context and progress controls."""
+    try:
 
-    def __init__(self, *args, **kwargs):
+        result = env.execute({
+            "command": (
+                "if [ -d tests_new ]; then "
+                "find tests_new -type f "
+                "-name 'test_*.py' -print; "
+                "fi"
+            )
+        })
 
-        super().__init__(*args, **kwargs)
+        if result.get("returncode") != 0:
+
+            return "Test inventory unavailable."
+
+        output = result.get("output", "").strip()
+
+        return output[:3000] or "No existing test files."
+
+    except Exception as error:
+
+        return f"Test inventory unavailable: {error}"
+
+
+# ============================================================
+# Technique-specific phase agent
+# ============================================================
+
+class PhasedTestingAgent(DefaultAgent):
+
+    def __init__(
+        self,
+        model,
+        env,
+        *,
+        phase_name,
+        phase_budget,
+        minimum_remaining=GLOBAL_TOKEN_RESERVE,
+        **kwargs
+    ):
+
+        super().__init__(
+            model,
+            env,
+            **kwargs
+        )
+
+        self.phase_name = phase_name
+
+        self.phase_budget = phase_budget
+
+        self.minimum_remaining = minimum_remaining
+
+        self.starting_tokens = model.tokens_left
+
+        self.previous_request_cost = 0
 
         self.control_events = []
 
-        self.low_budget_warning_sent = False
-        self.critical_budget_warning_sent = False
-
         self.context_statistics = []
 
+        self.quality_events = []
+
+        self.last_quality_result = None
+
+        initial_report = (
+            run_quality_gate(env)
+            if ENABLE_QUALITY_CONTROL
+            else {}
+        )
+
+        self.initial_fingerprints = dict(
+            initial_report.get("fingerprints", {})
+        )
+
+        self.test_fingerprints = dict(
+            self.initial_fingerprints
+        )
+
+        self.last_quality_result = initial_report
+
+        self.progress_warning_sent = False
+
+        self.phase_budget_warning_sent = False
+
+    # --------------------------------------------------------
+    # Phase resource accounting
+    # --------------------------------------------------------
+
+    @property
+    def phase_tokens_used(self):
+
+        return max(
+            0,
+            self.starting_tokens - self.model.tokens_left
+        )
+
+    @property
+    def phase_tokens_left(self):
+
+        local_remaining = (
+            self.phase_budget - self.phase_tokens_used
+        )
+
+        global_remaining = (
+            self.model.tokens_left
+            - self.minimum_remaining
+        )
+
+        return max(
+            0,
+            min(local_remaining, global_remaining)
+        )
+
     def add_control_message(self, content):
-        """Add an execution-time instruction to the agent."""
 
         message = self.model.format_message(
             role="user",
@@ -348,248 +405,750 @@ class ControlledTestingAgent(DefaultAgent):
         self.add_messages(message)
 
         self.control_events.append({
+            "phase": self.phase_name,
             "model_calls": self.n_calls,
             "message": content,
-            "tokens_left": getattr(
-                self.model,
-                "tokens_left",
-                None
-            )
+            "global_tokens_left":
+                self.model.tokens_left,
+            "phase_tokens_left":
+                self.phase_tokens_left
         })
 
-    def monitor_progress(self):
-        """Intervene when exploration delays test generation."""
+    def finish_phase(self, reason):
+        """End this phase without ending the entire solve."""
 
-        directory = self.extra_template_vars.get(
-            "new_tests_dir",
-            "tests_new"
+        message = {
+            "role": "exit",
+            "content": reason,
+            "extra": {
+                "exit_status": reason,
+                "submission": ""
+            }
+        }
+
+        return self.add_messages(message)
+
+    # --------------------------------------------------------
+    # Phase budget enforcement
+    # --------------------------------------------------------
+
+    def can_request_model(self):
+
+        # Estimate the next request size using the
+        # previous observed token consumption.
+        estimated_request = max(
+            MIN_REQUEST_HEADROOM,
+            int(self.previous_request_cost * 1.25)
         )
 
-        calls = self.n_calls
+        if (
+            self.phase_tokens_left
+            <= estimated_request
+        ):
 
-        if calls < INITIAL_EXPLORATION_LIMIT:
+            return False
+
+        return True
+
+    def monitor_phase_budget(self):
+
+        remaining = self.phase_tokens_left
+
+        warning_threshold = max(
+            MIN_REQUEST_HEADROOM * 3,
+            self.previous_request_cost * 3
+        )
+
+        if (
+            remaining <= warning_threshold
+            and not self.phase_budget_warning_sent
+        ):
+
+            self.phase_budget_warning_sent = True
+
+            self.add_control_message(
+                f"PHASE BUDGET WARNING: approximately "
+                f"{remaining} tokens remain in this phase. "
+                "Stop broad exploration. Complete outstanding "
+                "test corrections and finish this phase."
+            )
+
+    # --------------------------------------------------------
+    # Progress monitoring
+    # --------------------------------------------------------
+
+    def monitor_progress(self):
+
+        if self.phase_name == "oracle_review":
+            return
+
+        if self.n_calls < INITIAL_EXPLORATION_LIMIT:
             return
 
         if (
-            calls - INITIAL_EXPLORATION_LIMIT
+            self.n_calls - INITIAL_EXPLORATION_LIMIT
         ) % PROGRESS_CHECK_INTERVAL != 0:
             return
 
-        test_files = count_generated_test_files(
-            self.env,
-            directory
-        )
+        report = run_quality_gate(self.env)
 
-        if test_files == 0:
-
-            self.add_control_message(
-                f"PROGRESS CONTROL: You have completed "
-                f"{calls} model calls but have not written "
-                f"any pytest test files. "
-                f"Stop broad project exploration. "
-                f"Use the documentation and analysis "
-                f"already available to select one well-supported "
-                f"testing target. "
-                f"Your next action should create a meaningful "
-                f"test_*.py file in {directory}. "
-                f"Write a small batch of specification-supported "
-                f"tests, then validate them before exploring "
-                f"another target."
-            )
-
-    def monitor_budget(self):
-        """Adapt priorities to the remaining course token budget."""
-
-        remaining = getattr(
-            self.model,
-            "tokens_left",
-            None
-        )
-
-        if remaining is None or remaining <= 0:
+        if "error" in report:
             return
 
-        if remaining <= CRITICAL_TOKEN_THRESHOLD:
-
-            if not self.critical_budget_warning_sent:
-
-                self.critical_budget_warning_sent = True
-
-                self.add_control_message(
-                    f"CRITICAL TOKEN BUDGET: Approximately "
-                    f"{remaining} tokens remain. "
-                    f"Do not perform broad source exploration. "
-                    f"Preserve existing meaningful tests. "
-                    f"If no tests exist, immediately write "
-                    f"a small specification-supported test file. "
-                    f"Otherwise prioritize validation, "
-                    f"essential corrections and submission. "
-                    f"Submit before the remaining budget expires."
-                )
-
-        elif remaining <= LOW_TOKEN_THRESHOLD:
-
-            if not self.low_budget_warning_sent:
-
-                self.low_budget_warning_sent = True
-
-                self.add_control_message(
-                    f"LOW TOKEN BUDGET: Approximately "
-                    f"{remaining} tokens remain. "
-                    f"Prioritize executable tests over further "
-                    f"exploration. Write any remaining "
-                    f"high-confidence tests, validate them "
-                    f"and prepare for submission."
-                )
-
-    def step(self):
-        """Monitor progress before the normal agent step."""
-
-        self.monitor_progress()
-
-        self.monitor_budget()
-
-        return super().step()
-
-    def query(self):
-        """Query the course model using bounded context."""
-
-        full_messages = self.messages
-
-        managed_messages = build_managed_context(
-            full_messages
+        current = report.get(
+            "fingerprints",
+            {}
         )
 
-        managed_length = len(managed_messages)
-
-        full_chars = sum(
-            len(str(message.get("content", "")))
-            for message in full_messages
+        changed = any(
+            self.initial_fingerprints.get(name)
+            != fingerprint
+            for name, fingerprint in current.items()
         )
 
-        managed_chars = sum(
-            len(str(message.get("content", "")))
-            for message in managed_messages
-        )
+        if not changed:
 
-        self.context_statistics.append({
-            "call": self.n_calls + 1,
-            "full_messages": len(full_messages),
-            "managed_messages": managed_length,
-            "full_characters": full_chars,
-            "managed_characters": managed_chars,
-            "tokens_left_before_call": getattr(
-                self.model,
-                "tokens_left",
-                None
+            self.add_control_message(
+                f"PHASE PROGRESS CONTROL: "
+                f"{self.n_calls} calls have completed "
+                "without creating or modifying tests "
+                "during this phase. "
+                "Use the supplied technique-specific "
+                "analysis and documented behavior. "
+                "Write a small batch of meaningful "
+                "tests now instead of continuing "
+                "broad source inspection."
             )
-        })
 
-        # Temporarily expose the managed context to
-        # the inherited query implementation.
-        self.messages = managed_messages
+    # --------------------------------------------------------
+    # Automatic quality monitoring
+    # --------------------------------------------------------
+
+    def monitor_test_quality(self):
+
+        if not ENABLE_QUALITY_CONTROL:
+            return
+
+        report = run_quality_gate(self.env)
+
+        if "error" in report:
+
+            self.quality_events.append({
+                "model_calls": self.n_calls,
+                "error": report["error"]
+            })
+
+            return
+
+        current = report.get("fingerprints", {})
+
+        invalid = report.get("invalid_files", [])
+
+        previous_invalid = (
+            self.last_quality_result or {}
+        ).get("invalid_files", [])
+
+        changed = [
+            name
+            for name, fingerprint in current.items()
+            if self.test_fingerprints.get(name)
+            != fingerprint
+        ]
+
+        removed = [
+            name
+            for name in self.test_fingerprints
+            if name not in current
+        ]
+
+        self.test_fingerprints = current
+
+        self.last_quality_result = report
+
+        if (
+            not changed
+            and not removed
+            and invalid == previous_invalid
+        ):
+
+            return
+
+        event = {
+            "phase": self.phase_name,
+            "model_calls": self.n_calls,
+            "changed_files": changed,
+            "removed_files": removed,
+            "total_valid": report["total_valid"],
+            "total_invalid": report["total_invalid"],
+            "invalid_files": invalid
+        }
+
+        if invalid:
+
+            diagnostics = "\n".join(
+                f"{item['file']}: "
+                + "; ".join(item["violations"])
+                for item in invalid
+            )
+
+            self.add_control_message(
+                "AUTOMATIC QUALITY CONTROL FAILED:\n"
+                + diagnostics[:QUALITY_FEEDBACK_MAX_CHARS]
+                + "\nCorrect these generated files. "
+                "Never import sys or modify sys.path. "
+                "Use ordinary package imports."
+            )
+
+            event["collection_status"] = "skipped"
+
+            self.quality_events.append(event)
+
+            return
+
+        if not current:
+
+            event["collection_status"] = "no_files"
+
+            self.quality_events.append(event)
+
+            return
 
         try:
 
-            # Preserve DefaultAgent's step limits,
-            # cost accounting and course model access.
+            result = self.env.execute({
+                "command": (
+                    "PYTHONDONTWRITEBYTECODE=1 "
+                    "check_tests"
+                ),
+                "timeout": 150
+            })
+
+            output = result.get("output", "") or ""
+
+            returncode = result.get("returncode")
+
+            event["check_tests_returncode"] = (
+                returncode
+            )
+
+            event["check_tests_output"] = (
+                output[-QUALITY_FEEDBACK_MAX_CHARS:]
+            )
+
+            if returncode == 0:
+
+                event["collection_status"] = (
+                    "checker_passed"
+                )
+
+                self.add_control_message(
+                    "AUTOMATIC QUALITY CONTROL PASSED:\n"
+                    + output[-700:]
+                    + "\nThis is a structural check only. "
+                    "Verify test expectations using "
+                    "documented public behavior."
+                )
+
+            else:
+
+                event["collection_status"] = (
+                    "checker_failed"
+                )
+
+                self.add_control_message(
+                    "AUTOMATIC QUALITY CONTROL FAILED:\n"
+                    + output[-QUALITY_FEEDBACK_MAX_CHARS:]
+                    + "\nCorrect the reported problems."
+                )
+
+        except Exception as error:
+
+            event["collection_status"] = "error"
+
+            event["error"] = str(error)
+
+        self.quality_events.append(event)
+
+    # --------------------------------------------------------
+    # Controlled execution
+    # --------------------------------------------------------
+
+    def step(self):
+
+        # Programmatic phase termination.
+        # No model call is required to move to the next phase.
+        if not self.can_request_model():
+
+            return self.finish_phase(
+                "PhaseBudgetReached"
+            )
+
+        self.monitor_phase_budget()
+
+        self.monitor_progress()
+
+        result = super().step()
+
+        if (
+            not self.messages
+            or self.messages[-1].get("role") != "exit"
+        ):
+
+            self.monitor_test_quality()
+
+        return result
+
+    # --------------------------------------------------------
+    # Managed query
+    # --------------------------------------------------------
+
+    def query(self):
+
+        full_messages = self.messages
+
+        managed = build_managed_context(
+            full_messages
+        )
+
+        managed_length = len(managed)
+
+        tokens_before = self.model.tokens_left
+
+        stats = {
+            "phase": self.phase_name,
+            "call": self.n_calls + 1,
+            "full_messages": len(full_messages),
+            "managed_messages": managed_length,
+            "full_characters": sum(
+                len(str(m.get("content", "")))
+                for m in full_messages
+            ),
+            "managed_characters": sum(
+                len(str(m.get("content", "")))
+                for m in managed
+            ),
+            "global_tokens_left_before":
+                tokens_before,
+            "phase_tokens_left_before":
+                self.phase_tokens_left
+        }
+
+        self.context_statistics.append(stats)
+
+        self.messages = managed
+
+        try:
+
             return super().query()
 
         finally:
 
-            # Retain messages added by the inherited query.
-            new_messages = self.messages[managed_length:]
+            added = self.messages[managed_length:]
 
-            # Restore the original full trajectory.
             self.messages = full_messages
 
-            self.messages.extend(new_messages)
+            self.messages.extend(added)
+
+            self.previous_request_cost = max(
+                0,
+                tokens_before - self.model.tokens_left
+            )
+
+            stats["observed_request_tokens"] = (
+                self.previous_request_cost
+            )
+
+    # --------------------------------------------------------
+    # Experimental instrumentation
+    # --------------------------------------------------------
 
     def serialize(self, *extra_dicts):
-        """Preserve additional architectural measurements."""
 
         return super().serialize(
             *extra_dicts,
             {
                 "hybrid_control": {
-                    "control_events": self.control_events,
+                    "phase": self.phase_name,
+                    "phase_budget": self.phase_budget,
+                    "phase_tokens_used":
+                        self.phase_tokens_used,
+                    "phase_tokens_left":
+                        self.phase_tokens_left,
+                    "control_events":
+                        self.control_events,
                     "context_statistics":
                         self.context_statistics,
-                    "configuration": {
-                        "initial_exploration_limit":
-                            INITIAL_EXPLORATION_LIMIT,
-                        "progress_check_interval":
-                            PROGRESS_CHECK_INTERVAL,
-                        "max_context_turns":
-                            MAX_CONTEXT_TURNS,
-                        "max_observation_chars":
-                            MAX_OBSERVATION_CHARS,
-                        "low_token_threshold":
-                            LOW_TOKEN_THRESHOLD,
-                        "critical_token_threshold":
-                            CRITICAL_TOKEN_THRESHOLD
-                    }
+                    "quality_events":
+                        self.quality_events
                 }
             }
         )
 
 
+# ============================================================
+# Phase configuration
+# ============================================================
+
+def build_phases():
+
+    phases = []
+
+    if ENABLE_EP_BVA:
+
+        phases.append({
+            "name": "ep_bva",
+            "budget": EP_BVA_BUDGET,
+            "analysis": run_ep_bva,
+            "prefix": "test_ep_"
+        })
+
+    if ENABLE_MODEL_BASED:
+
+        phases.append({
+            "name": "model_based",
+            "budget": MODEL_BASED_BUDGET,
+            "analysis": run_state_model,
+            "prefix": "test_model_"
+        })
+
+    if ENABLE_METAMORPHIC:
+
+        phases.append({
+            "name": "metamorphic",
+            "budget": METAMORPHIC_BUDGET,
+            "analysis": run_metamorphic,
+            "prefix": "test_meta_"
+        })
+
+    if ENABLE_ORACLE_REVIEW:
+
+        phases.append({
+            "name": "oracle_review",
+            "budget": ORACLE_REVIEW_BUDGET,
+            "analysis": None,
+            "prefix": "test_review_"
+        })
+
+    return phases
+
+
+# ============================================================
+# Harness entry point
+# ============================================================
+
 def solve(task, model, env) -> None:
 
-    # Phase 1: Load prompts
     prompts = yaml.safe_load(
-        (Path(task.student_dir) / "prompts" / "agent.yaml")
-        .read_text()
+        (
+            Path(task.student_dir)
+            / "prompts"
+            / "agent.yaml"
+        ).read_text()
     )
 
-    # Phase 2: Static analysis
-    static_analysis_results = run_static_analysis(
-        task, env
+    phases = build_phases()
+
+    # Run static analysis once and reuse the results.
+    static_results = run_static_analysis(
+        task,
+        env
     )
 
-    # Phase 3: Equivalence partitioning and BVA
-    ep_bva_results = run_ep_bva(
-        task, env
+    trajectory_path = Path(
+        task.trajectory_path
     )
 
-    # Phase 4: Stateful class discovery
-    state_model_results = run_state_model(
-        task, env
+    trajectory_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
     )
 
-    # Phase 5: Metamorphic testing
-    metamorphic_results = run_metamorphic(
-        task, env
-    )
+    phase_summaries = []
 
-    # Phase 6: Initialize LLM agent
-    agent = ControlledTestingAgent(
-        model,
-        env,
-        system_template=prompts["system_template"],
-        instance_template=prompts["instance_template"],
-        step_limit=task.step_limit,
-        cost_limit=0,
-        output_path=task.trajectory_path,
-    )
+    phase_trajectories = []
 
+    all_context_statistics = []
 
-    # Phase 7: Generate targeted tests
-    agent.run(
-        project=task.project,
-        package=task.package,
-        summary=task.summary,
-        new_tests_dir=task.new_tests_dir,
-        max_tests=task.max_tests,
-        tools=task.tools,
+    all_control_events = []
 
-        static_analysis=static_analysis_results,
-        ep_bva=ep_bva_results,
-        state_model=state_model_results,
-        metamorphic=metamorphic_results,
+    all_quality_events = []
 
-        static_analysis_enabled=ENABLE_STATIC_ANALYSIS,
-        ep_bva_enabled=ENABLE_EP_BVA,
-        model_based_enabled=ENABLE_MODEL_BASED,
-        metamorphic_enabled=ENABLE_METAMORPHIC,
-    )
+    total_calls = 0
+
+    final_quality_result = None
+
+    initial_tokens = model.tokens_left
+
+    last_trajectory = None
+
+    try:
+
+        for index, phase in enumerate(phases):
+
+            phase_name = phase["name"]
+
+            # Preserve the planned allowance for subsequent
+            # phases, including independent oracle review.
+            future_budget = sum(
+                p["budget"]
+                for p in phases[index + 1:]
+            )
+
+            reserve = (
+                future_budget + GLOBAL_TOKEN_RESERVE
+            )
+
+            available = max(
+                0,
+                model.tokens_left - reserve
+            )
+
+            allocation = min(
+                phase["budget"],
+                available
+            )
+
+            if allocation <= MIN_REQUEST_HEADROOM:
+
+                phase_summaries.append({
+                    "phase": phase_name,
+                    "status": "SkippedInsufficientBudget",
+                    "allocated_tokens": allocation,
+                    "tokens_used": 0,
+                    "model_calls": 0
+                })
+
+                continue
+
+            # Respect the original total step limit.
+            if task.step_limit > 0:
+
+                remaining_steps = (
+                    task.step_limit - total_calls
+                )
+
+                if remaining_steps <= 0:
+
+                    phase_summaries.append({
+                        "phase": phase_name,
+                        "status": "SkippedStepLimit",
+                        "tokens_used": 0,
+                        "model_calls": 0
+                    })
+
+                    continue
+
+                remaining_phases = len(phases) - index
+
+                phase_step_limit = max(
+                    1,
+                    remaining_steps // remaining_phases
+                )
+
+            else:
+
+                phase_step_limit = 0
+
+            # Obtain only the current technique's analysis.
+            if phase["analysis"] is not None:
+
+                analysis = phase["analysis"](
+                    task,
+                    env
+                )
+
+            else:
+
+                analysis = (
+                    "Review the generated test suite "
+                    "against public specifications."
+                )
+
+            inventory = get_test_inventory(env)
+
+            phase_path = trajectory_path.with_name(
+                f"trajectory_{phase_name}.json"
+            )
+
+            agent = PhasedTestingAgent(
+                model,
+                env,
+                phase_name=phase_name,
+                phase_budget=allocation,
+                minimum_remaining=reserve,
+                system_template=prompts[
+                    "system_template"
+                ],
+                instance_template=prompts[
+                    "instance_template"
+                ],
+                step_limit=phase_step_limit,
+                cost_limit=0,
+                output_path=phase_path
+            )
+
+            phase_start_tokens = model.tokens_left
+
+            status = "Unknown"
+
+            try:
+
+                result = agent.run(
+                    project=task.project,
+                    package=task.package,
+                    summary=task.summary,
+                    new_tests_dir=task.new_tests_dir,
+                    max_tests=task.max_tests,
+                    tools=task.tools,
+                    phase=phase_name,
+                    phase_budget=allocation,
+                    file_prefix=phase["prefix"],
+                    existing_tests=inventory,
+                    static_analysis=static_results,
+                    technique_analysis=analysis
+                )
+
+                status = result.get(
+                    "exit_status",
+                    "Finished"
+                )
+
+            except Exception as error:
+
+                status = type(error).__name__
+
+                # Record unexpected failures without silently
+                # treating them as successful execution.
+                agent.control_events.append({
+                    "phase": phase_name,
+                    "error": str(error)
+                })
+
+            finally:
+
+                total_calls += agent.n_calls
+
+                spent = max(
+                    0,
+                    phase_start_tokens - model.tokens_left
+                )
+
+                phase_summaries.append({
+                    "phase": phase_name,
+                    "status": status,
+                    "allocated_tokens": allocation,
+                    "tokens_used": spent,
+                    "model_calls": agent.n_calls,
+                    "remaining_global_tokens":
+                        model.tokens_left,
+                    "trajectory": phase_path.name
+                })
+
+                all_context_statistics.extend(
+                    agent.context_statistics
+                )
+
+                all_control_events.extend(
+                    agent.control_events
+                )
+
+                all_quality_events.extend(
+                    agent.quality_events
+                )
+
+                last_trajectory = agent.serialize()
+
+                phase_trajectories.append(
+                    last_trajectory
+                )
+
+                phase_path.write_text(
+                    json.dumps(
+                        last_trajectory,
+                        indent=2
+                    )
+                )
+
+            if model.tokens_left <= 0:
+                break
+
+    finally:
+
+        # Perform final deterministic cleanup even when
+        # a generation or review phase fails.
+        if ENABLE_QUALITY_CONTROL:
+
+            final_quality_result = run_quality_gate(
+                env,
+                prune=True
+            )
+
+        # Preserve the main trajectory expected by the harness.
+        combined = (
+            dict(last_trajectory)
+            if last_trajectory is not None
+            else {
+                "info": {},
+                "messages": [],
+                "trajectory_format":
+                    "mini-swe-agent-1.1"
+            }
+        )
+
+        combined["hybrid_control"] = {
+            "architecture": "hybrid_v4",
+            "phase_summaries": phase_summaries,
+            "context_statistics":
+                all_context_statistics,
+            "control_events":
+                all_control_events,
+            "quality_events":
+                all_quality_events,
+            "final_quality_result":
+                final_quality_result,
+            "total_model_calls":
+                total_calls,
+            "total_tokens_used":
+                initial_tokens - model.tokens_left,
+            "remaining_tokens":
+                model.tokens_left,
+            "configuration": {
+                "ep_bva_budget": EP_BVA_BUDGET,
+                "model_based_budget": MODEL_BASED_BUDGET,
+                "metamorphic_budget": METAMORPHIC_BUDGET,
+                "oracle_review_budget": ORACLE_REVIEW_BUDGET,
+                "global_token_reserve": GLOBAL_TOKEN_RESERVE,
+                "max_context_turns": MAX_CONTEXT_TURNS,
+                "max_observation_chars":
+                    MAX_OBSERVATION_CHARS
+            }
+        }
+
+        combined["phase_trajectories"] = (
+            phase_trajectories
+        )
+
+        # The main messages list represents the final phase.
+        # Complete independent histories are preserved above
+        # and in their individual trajectory files.
+        combined.setdefault("info", {})
+
+        combined["info"]["phase_count"] = len(
+            phase_trajectories
+        )
+
+        combined["info"].setdefault(
+            "model_stats",
+            {}
+        )
+
+        combined["info"]["model_stats"]["api_calls"] = (
+            total_calls
+        )
+
+        trajectory_path.write_text(
+            json.dumps(
+                combined,
+                indent=2
+            )
+        )

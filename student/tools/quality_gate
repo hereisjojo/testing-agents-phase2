@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""quality_gate: inspect generated pytest files for compliance.
+
+Usage:
+    quality_gate
+    quality_gate --prune
+
+Reports file fingerprints, syntax errors and prohibited
+source-access operations.
+
+The --prune option removes generated test files that
+have confirmed syntax or source-access violations.
+
+Does not measure bug detection or inspect hidden versions.
+
+Exit code 0 means inspection completed successfully,
+not necessarily that every file passed.
+"""
+
+import argparse
+import ast
+import hashlib
+import json
+
+from pathlib import Path
+
+from testagent.evaluate import source_access
+
+
+# ============================================================
+# File fingerprinting
+# ============================================================
+
+def fingerprint_file(path):
+    """Generate a SHA-256 fingerprint of file contents."""
+
+    return hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+
+
+# ============================================================
+# Individual test file inspection
+# ============================================================
+
+def inspect_test_file(path):
+    """Inspect a generated test without executing it."""
+
+    result = {
+        "file": str(path),
+        "fingerprint": None,
+        "valid": False,
+        "violations": [],
+        "prunable": False
+    }
+
+    try:
+
+        # Do not follow symbolic links.
+        if path.is_symlink():
+
+            result["violations"].append(
+                "Symbolic links are not supported"
+            )
+
+            result["prunable"] = True
+
+            return result
+
+        # Generate content fingerprint.
+        result["fingerprint"] = fingerprint_file(
+            path
+        )
+
+        # Validate Python syntax.
+        try:
+
+            ast.parse(
+                path.read_bytes()
+            )
+
+        except SyntaxError as error:
+
+            result["violations"].append(
+                f"Syntax error on line "
+                f"{error.lineno}: {error.msg}"
+            )
+
+            result["prunable"] = True
+
+            return result
+
+        # Reuse the evaluator's source-access checker.
+        reason = source_access(path)
+
+        if reason:
+
+            result["violations"].append(
+                f"Prohibited source access: {reason}"
+            )
+
+            result["prunable"] = True
+
+            return result
+
+        # The file passed deterministic compliance checks.
+        result["valid"] = True
+
+    except Exception as error:
+
+        result["violations"].append(
+            f"Inspection error: {error}"
+        )
+
+    return result
+
+
+# ============================================================
+# Test suite inspection
+# ============================================================
+
+def inspect_test_suite(directory, prune=False):
+    """Inspect all generated test files."""
+
+    directory = Path(directory)
+
+    if directory.is_symlink():
+
+        raise ValueError(
+            "Test directory must not be a symbolic link"
+        )
+
+    files = sorted(
+        directory.rglob("test_*.py")
+    )
+
+    results = []
+
+    removed_files = []
+
+    for path in files:
+
+        # Never traverse or delete files through
+        # an external parent directory.
+        if not path.parent.resolve().is_relative_to(
+            directory.resolve()
+        ):
+
+            continue
+
+        if (
+            not path.is_symlink()
+            and not path.is_file()
+        ):
+
+            continue
+
+        result = inspect_test_file(path)
+
+        # Remove confirmed deterministic violations
+        # only when pruning is explicitly requested.
+        if prune and result["prunable"]:
+
+            try:
+
+                path.unlink()
+
+                removed_files.append(
+                    str(path)
+                )
+
+            except OSError as error:
+
+                result["violations"].append(
+                    f"Removal failed: {error}"
+                )
+
+        results.append(result)
+
+    # Separate compliant and noncompliant files.
+    valid_files = [
+        result["file"]
+        for result in results
+        if result["valid"]
+    ]
+
+    invalid_files = [
+        result
+        for result in results
+        if not result["valid"]
+    ]
+
+    # Preserve fingerprints for remaining files.
+    fingerprints = {
+        result["file"]: result["fingerprint"]
+
+        for result in results
+
+        if result["fingerprint"] is not None
+        and result["file"] not in removed_files
+    }
+
+    # Return structured inspection results.
+    return {
+        "technique":
+            "automatic_quality_control",
+
+        "directory":
+            str(directory),
+
+        "total_files":
+            len(results),
+
+        "valid_files":
+            valid_files,
+
+        "invalid_files":
+            invalid_files,
+
+        "removed_files":
+            removed_files,
+
+        "fingerprints":
+            fingerprints,
+
+        "total_valid":
+            len(valid_files),
+
+        "total_invalid":
+            len(invalid_files),
+
+        "total_removed":
+            len(removed_files),
+
+        "all_compliant":
+            not invalid_files
+    }
+
+
+# ============================================================
+# Command-line interface
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help=(
+            "Remove confirmed noncompliant "
+            "generated test files"
+        )
+    )
+
+    args = parser.parse_args()
+
+    result = inspect_test_suite(
+        "tests_new",
+        prune=args.prune
+    )
+
+    print(
+        json.dumps(result)
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+
+    raise SystemExit(main())
