@@ -11,7 +11,7 @@ Reuses the V4 phased testing architecture and adds:
 
 All phases share the supplied course model and workspace.
 """
-
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import shlex
@@ -885,6 +885,67 @@ def build_generation_phases():
     return phases
 
 
+
+# ============================================================
+# Concurrent deterministic analysis
+# ============================================================
+
+def run_concurrent_analysis(task, env, phases):
+    """
+    Execute all enabled deterministic testing engines
+    concurrently before the first LLM request.
+
+    No model calls are made during this stage.
+    """
+
+    analysis_jobs = {
+        "static_analysis": v4.run_static_analysis
+    }
+
+    for phase in phases:
+
+        analysis_jobs[phase["name"]] = phase["analysis"]
+
+    results = {}
+
+    print("[Analysis] Starting concurrent execution")
+
+    with ThreadPoolExecutor(
+        max_workers=len(analysis_jobs)
+    ) as executor:
+
+        futures = {
+            name: executor.submit(
+                analysis_function,
+                task,
+                env
+            )
+            for name, analysis_function
+            in analysis_jobs.items()
+        }
+
+        for name, future in futures.items():
+
+            try:
+
+                results[name] = future.result()
+
+                print(f"[Analysis] {name}: completed")
+
+            except Exception as error:
+
+                results[name] = (
+                    f"{name} unavailable: {error}. "
+                    "Continue with focused manual analysis."
+                )
+
+                print(f"[Analysis] {name}: failed")
+
+    print("[Analysis] All analysis jobs finished")
+
+    return results
+
+
 # ============================================================
 # Main harness entry point
 # ============================================================
@@ -912,10 +973,14 @@ def solve(task, model, env) -> None:
 
     initial_tokens = model.tokens_left
 
-    static_results = v4.run_static_analysis(
+    # Execute deterministic analysis concurrently.
+    analysis_results = run_concurrent_analysis(
         task,
-        env
+        env,
+        phases
     )
+
+    static_results = analysis_results["static_analysis"]
 
     phase_summaries = []
 
@@ -1240,10 +1305,7 @@ def solve(task, model, env) -> None:
 
                 continue
 
-            analysis = phase["analysis"](
-                task,
-                env
-            )
+            analysis = analysis_results[phase["name"]]
 
             run_unit(
                 phase_name=phase["name"],
