@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Collect and summarize generated pytest test cases.
+
+Reports actual collected test counts, including
+parameterized cases, grouped by file and testing phase.
+
+Does not inspect hidden implementations or evaluator results.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import os
+
+from pathlib import Path
+from collections import defaultdict
+
+from testagent.evaluate import source_access
+
+
+PHASE_PREFIXES = {
+    "test_ep_": "ep_bva",
+    "test_model_": "model_based",
+    "test_meta_": "metamorphic",
+    "test_review_": "oracle_review"
+}
+
+
+def identify_phase(filename):
+    """Identify the generation phase from a filename."""
+
+    name = Path(filename).name
+
+    for prefix, phase in PHASE_PREFIXES.items():
+
+        if name.startswith(prefix):
+            return phase
+
+    return "other"
+
+
+def collect_inventory():
+    """Collect generated pytest cases without running them."""
+
+    directory = Path("tests_new")
+
+    files = sorted(
+        directory.rglob("test_*.py")
+    )
+
+    report = {
+        "technique": "test_inventory",
+        "total_files": len(files),
+        "total_tests": 0,
+        "files": [],
+        "phase_counts": {},
+        "collection_success": True,
+        "errors": []
+    }
+
+    if not files:
+        return report
+
+    # Check compliance before importing tests through pytest.
+    for path in files:
+
+        if path.is_symlink():
+
+            report["errors"].append(
+                f"{path}: symbolic link"
+            )
+
+            continue
+
+        try:
+
+            reason = source_access(path)
+
+            if reason:
+
+                report["errors"].append(
+                    f"{path}: {reason}"
+                )
+
+        except Exception as error:
+
+            report["errors"].append(
+                f"{path}: {error}"
+            )
+
+    if report["errors"]:
+
+        report["collection_success"] = False
+
+        return report
+
+    env = os.environ.copy()
+
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    try:
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--collect-only",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                str(directory)
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env
+        )
+
+    except Exception as error:
+
+        report["collection_success"] = False
+
+        report["errors"].append(str(error))
+
+        return report
+
+    if result.returncode not in (0, 5):
+
+        report["collection_success"] = False
+
+        report["errors"].append(
+            result.stdout[-3000:]
+            + result.stderr[-1000:]
+        )
+
+        return report
+
+    collected = defaultdict(list)
+
+    for line in result.stdout.splitlines():
+
+        line = line.strip()
+
+        if "::" not in line:
+            continue
+
+        filename = line.split("::", 1)[0]
+
+        if not filename.startswith("tests_new/"):
+            continue
+
+        if not filename.endswith(".py"):
+            continue
+
+        collected[filename].append(line)
+
+    phase_counts = defaultdict(int)
+
+    for path in files:
+
+        filename = path.as_posix()
+
+        tests = collected.get(filename, [])
+
+        phase = identify_phase(filename)
+
+        count = len(tests)
+
+        phase_counts[phase] += count
+
+        report["files"].append({
+            "file": filename,
+            "phase": phase,
+            "test_count": count,
+            "test_ids": tests
+        })
+
+        report["total_tests"] += count
+
+    report["phase_counts"] = dict(phase_counts)
+
+    return report
+
+
+def summarize_inventory(report):
+    """Return compact inventory without individual test IDs."""
+
+    return {
+        **report,
+        "files": [
+            {
+                "file": item["file"],
+                "phase": item["phase"],
+                "test_count": item["test_count"]
+            }
+            for item in report["files"]
+        ]
+    }
+
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Omit individual pytest test IDs"
+    )
+
+    args = parser.parse_args()
+
+    report = collect_inventory()
+
+    if args.summary:
+
+        report = summarize_inventory(report)
+
+    print(json.dumps(report))
+
+    return 0
+
+
+if __name__ == "__main__":
+
+    raise SystemExit(main())
