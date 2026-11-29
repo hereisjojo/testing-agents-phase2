@@ -279,12 +279,77 @@ instance_template: |
 
   ## Suggested approach
 
-  1. Read the README and list the public classes and functions.
-  2. For each one, read its docstring and code, and note what it promises.
-  3. Write tests for those promises, especially boundaries and edge cases.
-  4. Run your tests with `python -m pytest -q {{new_tests_dir}}`. A failing test is either a bug you found
-     or a mistake in your test: check the documentation again before keeping it.
-  5. When you are done, run `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT` as a separate command.
+  1. Read the README, documentation and existing tests.
+     Identify the public classes and functions.
+
+  2. Examine their docstrings and implementation to
+     identify documented behavior and testing gaps.
+
+  3. Use the enabled testing techniques to identify
+     promising targets and generate meaningful tests.
+
+     {% if static_analysis_enabled %}
+     - Use static analysis to identify branches,
+       comparisons and state interactions.
+     {% endif %}
+
+     {% if ep_bva_enabled %}
+     - Use EP/BVA to select representative inputs
+       and boundary values.
+     {% endif %}
+
+     {% if model_based_enabled %}
+     - Construct state models and use generated
+       operation sequences to test stateful behavior.
+     {% endif %}
+
+     {% if metamorphic_enabled %}
+     - Use specification-supported metamorphic
+       relations to test related executions.
+     {% endif %}
+
+  4. Write new pytest tests incrementally in
+     `{{new_tests_dir}}/`.
+
+     Prioritize distinct documented behaviors.
+     Include meaningful assertions and avoid
+     redundant tests.
+
+  5. Validate the generated tests using:
+
+       check_tests
+
+     Address syntax errors, forbidden operations,
+     missing assertions and collection errors.
+
+  6. Run your tests with:
+
+       python -m pytest -q {{new_tests_dir}}
+
+     A failing test is either a bug you found or
+     a mistake in your test.
+
+     Check the documentation again before keeping it.
+     Do not automatically remove legitimate
+     bug-revealing tests.
+
+     Do not change expected values merely to match
+     the potentially buggy implementation.
+
+  7. Review the test suite before submission.
+
+     - Ensure expected behavior is documented.
+     - Remove unsupported and redundant tests.
+     - Ensure tests are independent and deterministic.
+     - Ensure no forbidden operations are used.
+     - Ensure original project files remain unchanged.
+     - Keep the test count within {{max_tests}}.
+
+  8. When you are done, run:
+
+       echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+
+     Run this as a separate command.
 
   ## Tools
 
