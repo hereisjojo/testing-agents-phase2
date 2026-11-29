@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Analyze Python source code without executing it.
+
+Usage:
+    static_analysis <package>
+
+Returns structured JSON containing information about
+Python source files and their ASTs.
+"""
+
+import argparse
+import ast
+import json
+from pathlib import Path
+
+COMPARISON_OPERATORS = {
+    ast.Lt: "<",
+    ast.LtE: "<=",
+    ast.Gt: ">",
+    ast.GtE: ">=",
+    ast.Eq: "==",
+    ast.NotEq: "!=",
+    ast.Is: "is",
+    ast.IsNot: "is not",
+    ast.In: "in",
+    ast.NotIn: "not in"
+}
+
+MUTATING_METHODS = {
+    "append",
+    "extend",
+    "insert",
+    "remove",
+    "pop",
+    "popitem",
+    "clear",
+    "update",
+    "add",
+    "discard",
+    "sort",
+    "reverse",
+    "setdefault",
+    "difference_update",
+    "intersection_update",
+    "symmetric_difference_update"
+}
+
+
+def discover_files(package_path: Path) -> list[Path]:
+    """Find all Python source files in the package."""
+    if package_path.is_file():
+        return [package_path] if package_path.suffix == ".py" else []
+
+    return sorted(package_path.rglob("*.py"))
+
+
+
+def numeric_constant(node: ast.AST):
+    """Extract a numeric literal without executing code."""
+
+    if isinstance(node, ast.Constant):
+        if type(node.value) in (int, float):
+            return node.value
+
+    if isinstance(node, ast.UnaryOp):
+        value = numeric_constant(node.operand)
+
+        if value is not None:
+            if isinstance(node.op, ast.USub):
+                return -value
+
+            if isinstance(node.op, ast.UAdd):
+                return value
+
+    return None
+
+
+
+def extract_comparisons(expression: ast.AST) -> list[dict]:
+    """Extract comparisons and potential numeric boundaries."""
+
+    comparisons = []
+
+    for node in ast.walk(expression):
+
+        if not isinstance(node, ast.Compare):
+            continue
+
+        operands = [node.left] + list(node.comparators)
+
+        for left, operator, right in zip(
+            operands,
+            node.ops,
+            operands[1:]
+        ):
+            comparisons.append({
+                "left": ast.unparse(left),
+                "operator": COMPARISON_OPERATORS.get(
+                    type(operator),
+                    type(operator).__name__
+                ),
+                "right": ast.unparse(right),
+                "left_constant": numeric_constant(left),
+                "right_constant": numeric_constant(right)
+            })
+
+    return comparisons
+
+
+
+def walk_function_body(function_node: ast.AST):
+    """Traverse a function body without entering nested definitions."""
+
+    def visit(node):
+        if isinstance(node, (
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.ClassDef,
+            ast.Lambda
+        )):
+            return
+
+        yield node
+
+        for child in ast.iter_child_nodes(node):
+            yield from visit(child)
+
+    for statement in function_node.body:
+        yield from visit(statement)
+
+
+
+def extract_branches(function_node: ast.AST) -> list[dict]:
+    """Extract conditional testing targets from a function."""
+
+    branches = []
+
+    conditional_nodes = (
+        ast.If,
+        ast.While,
+        ast.IfExp,
+        ast.Assert
+    )
+
+    for node in walk_function_body(function_node):
+
+        if isinstance(node, conditional_nodes):
+            branches.append({
+                "kind": type(node).__name__,
+                "line": node.lineno,
+                "condition": ast.unparse(node.test),
+                "comparisons": extract_comparisons(node.test)
+            })
+
+    return branches
+
+
+
+def extract_state_access(function_node: ast.AST) -> dict:
+    """Identify instance state reads, writes and potential mutations."""
+
+    reads = set()
+    writes = set()
+    mutations = set()
+
+    for node in walk_function_body(function_node):
+
+        # Direct instance attribute access.
+        if isinstance(node, ast.Attribute):
+
+            if (
+                isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+            ):
+                attribute = f"self.{node.attr}"
+
+                if isinstance(node.ctx, ast.Load):
+                    reads.add(attribute)
+
+                elif isinstance(node.ctx, ast.Store):
+                    writes.add(attribute)
+
+                elif isinstance(node.ctx, ast.Del):
+                    writes.add(attribute)
+
+        # Indexed assignments such as self.items[key] = value.
+        if isinstance(node, ast.Subscript):
+
+            if (
+                isinstance(node.value, ast.Attribute)
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id == "self"
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+            ):
+                writes.add(ast.unparse(node.value))
+
+        # Potential collection mutations.
+        if isinstance(node, ast.Call):
+
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in MUTATING_METHODS
+                and isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "self"
+            ):
+                mutations.add(ast.unparse(node.func.value))
+
+    return {
+        "reads": sorted(reads),
+        "writes": sorted(writes),
+        "potential_mutations": sorted(mutations)
+    }
+
+
+
+def extract_exceptions(function_node: ast.AST) -> list[dict]:
+    """Identify explicit exception-raising statements."""
+
+    exceptions = []
+
+    for node in walk_function_body(function_node):
+
+        if not isinstance(node, ast.Raise):
+            continue
+
+        exception_type = None
+        expression = None
+
+        if node.exc is not None:
+
+            expression = ast.unparse(node.exc)
+
+            if isinstance(node.exc, ast.Call):
+                exception_type = ast.unparse(node.exc.func)
+
+            else:
+                exception_type = ast.unparse(node.exc)
+
+        exceptions.append({
+            "line": node.lineno,
+            "type": exception_type,
+            "expression": expression
+        })
+
+    return exceptions
+
+
+
+def extract_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict:
+    """Extract useful information from a function or method."""
+
+    parameters = []
+
+    positional_args = node.args.posonlyargs + node.args.args
+
+    defaults = (
+        [None] * (len(positional_args) - len(node.args.defaults))
+        + list(node.args.defaults)
+    )
+
+    for arg, default in zip(positional_args, defaults):
+        parameters.append({
+            "name": arg.arg,
+            "kind": (
+                "positional_only"
+                if arg in node.args.posonlyargs
+                else "positional_or_keyword"
+            ),
+            "type": ast.unparse(arg.annotation)
+                    if arg.annotation else None,
+            "default": ast.unparse(default)
+                       if default is not None else None
+        })
+
+    if node.args.vararg:
+        parameters.append({
+            "name": node.args.vararg.arg,
+            "kind": "var_positional"
+        })
+
+    for arg, default in zip(
+        node.args.kwonlyargs, node.args.kw_defaults
+    ):
+        parameters.append({
+            "name": arg.arg,
+            "kind": "keyword_only",
+            "type": ast.unparse(arg.annotation)
+                    if arg.annotation else None,
+            "default": ast.unparse(default)
+                       if default is not None else None
+        })
+
+    if node.args.kwarg:
+        parameters.append({
+            "name": node.args.kwarg.arg,
+            "kind": "var_keyword"
+        })
+
+    return {
+        "name": node.name,
+        "line": node.lineno,
+        "async": isinstance(node, ast.AsyncFunctionDef),
+        "parameters": parameters,
+        "return_type": ast.unparse(node.returns)
+                    if node.returns else None,
+        "docstring": ast.get_docstring(node),
+        "branches": extract_branches(node),
+        "state_access": extract_state_access(node),
+        "exceptions": extract_exceptions(node)
+    }
+
+
+def extract_class(node: ast.ClassDef) -> dict:
+    """Extract useful information from a class."""
+
+    methods = []
+
+    for child in node.body:
+        if isinstance(
+            child, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            methods.append(extract_function(child))
+
+    return {
+        "name": node.name,
+        "line": node.lineno,
+        "docstring": ast.get_docstring(node),
+        "bases": [
+            ast.unparse(base) for base in node.bases
+        ],
+        "methods": methods
+    }
+
+
+
+def analyze_file(path: Path) -> dict:
+    """Parse a Python file and extract program information."""
+
+    try:
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
+
+        functions = []
+        classes = []
+
+        for node in tree.body:
+
+            if isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                functions.append(extract_function(node))
+
+            elif isinstance(node, ast.ClassDef):
+                classes.append(extract_class(node))
+
+        return {
+            "file": str(path),
+            "status": "success",
+            "lines": len(source.splitlines()),
+            "ast_nodes": sum(1 for _ in ast.walk(tree)),
+            "functions": functions,
+            "classes": classes
+        }
+
+    except (SyntaxError, OSError, UnicodeError) as error:
+        return {
+            "file": str(path),
+            "status": "error",
+            "message": str(error)
+        }
+
+
+
+def score_function(function: dict) -> dict:
+    """Calculate a heuristic testing priority score."""
+
+    branches = function.get("branches", [])
+    exceptions = function.get("exceptions", [])
+    state = function.get("state_access", {})
+
+    boundaries = set()
+
+    for branch in branches:
+        for comparison in branch["comparisons"]:
+
+            for side in ("left", "right"):
+                value = comparison.get(f"{side}_constant")
+
+                if value is not None:
+                    boundaries.add(value)
+
+    breakdown = {
+        "branches": len(branches) * 2,
+        "numeric_boundaries": len(boundaries) * 3,
+        "exceptions": len(exceptions) * 2,
+        "state_writes": len(state.get("writes", [])) * 2,
+        "state_mutations": len(
+            state.get("potential_mutations", [])
+        ) * 3,
+        "state_reads": len(state.get("reads", [])),
+        "documentation": 1 if function.get("docstring") else 0
+    }
+
+    return {
+        "score": sum(breakdown.values()),
+        "breakdown": breakdown,
+        "boundaries": sorted(boundaries)
+    }
+
+
+
+def prioritize_targets(files: list[dict]) -> list[dict]:
+    """Rank functions and methods by testing opportunities."""
+
+    targets = []
+
+    def add_target(file_path, function, class_name=None):
+
+        priority = score_function(function)
+
+        qualified_name = (
+            f"{class_name}.{function['name']}"
+            if class_name
+            else function["name"]
+        )
+
+        targets.append({
+            "file": file_path,
+            "name": qualified_name,
+            "line": function["line"],
+            "score": priority["score"],
+            "breakdown": priority["breakdown"],
+            "boundaries": priority["boundaries"]
+        })
+
+    for file in files:
+
+        if file.get("status") != "success":
+            continue
+
+        for function in file.get("functions", []):
+            add_target(file["file"], function)
+
+        for cls in file.get("classes", []):
+            for method in cls.get("methods", []):
+                add_target(
+                    file["file"],
+                    method,
+                    cls["name"]
+                )
+
+    return sorted(
+        targets,
+        key=lambda target: (
+            -target["score"],
+            target["file"],
+            target["line"]
+        )
+    )
+
+
+
+def main() -> int:
+
+    parser = argparse.ArgumentParser(
+        description="Perform static analysis on a Python package."
+    )
+
+    parser.add_argument(
+        "package",
+        help="Path to the Python package to analyze."
+    )
+
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Return ranked testing targets instead of full analysis."
+    )
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=None,
+        help="Maximum number of ranked targets to return."
+    )
+
+    args = parser.parse_args()
+    package_path = Path(args.package)
+
+    if not package_path.exists():
+        parser.error(f"Package not found: {package_path}")
+
+    if args.top is not None and args.top < 1:
+        parser.error("--top must be a positive integer")
+
+    files = discover_files(package_path)
+
+    analyzed_files = [
+        analyze_file(path)
+        for path in files
+    ]
+
+    targets = prioritize_targets(analyzed_files)
+
+    selected_targets = (
+        targets[:args.top]
+        if args.top is not None
+        else targets
+    )
+
+    results = {
+        "package": str(package_path),
+        "total_files": len(files),
+        "total_targets": len(targets),
+        "returned_targets": len(selected_targets),
+        "ranked_targets": selected_targets
+    }
+
+    if not args.summary:
+        results["files"] = analyzed_files
+
+    print(json.dumps(results, indent=2))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
