@@ -28,20 +28,20 @@ ENABLE_EP_BVA = True
 ENABLE_MODEL_BASED = True
 ENABLE_METAMORPHIC = True
 
-# Static analysis configuration
-STATIC_ANALYSIS_TOP_K = 25
+# Compact static analysis
+STATIC_ANALYSIS_TOP_K = 10
 
-# EP/BVA configuration
-EP_BVA_TOP_K = 10
-EP_BVA_MAX_CANDIDATES = 15
+# Compact EP/BVA
+EP_BVA_TOP_K = 5
+EP_BVA_MAX_CANDIDATES = 6
 
-# Model-based testing configuration
-STATE_MODEL_TOP_K = 10
+# Compact state discovery
+STATE_MODEL_TOP_K = 3
 
-# Metamorphic testing configuration
-METAMORPHIC_TOP_K = 10
-METAMORPHIC_MAX_SOURCES = 10
-METAMORPHIC_MAX_CASES = 8
+# Compact metamorphic analysis
+METAMORPHIC_TOP_K = 5
+METAMORPHIC_MAX_SOURCES = 6
+METAMORPHIC_MAX_CASES = 4
 
 
 def run_static_analysis(task, env) -> str:
@@ -70,7 +70,7 @@ def run_static_analysis(task, env) -> str:
 
         output = json.loads(result["output"])
 
-        return json.dumps(output, indent=2)
+        return json.dumps(output, separators=(",", ":"))
 
     except Exception as error:
         return (
@@ -201,6 +201,338 @@ def run_metamorphic(task, env) -> str:
             "Continue with other testing techniques."
         )
 
+# Agent execution control
+INITIAL_EXPLORATION_LIMIT = 4
+PROGRESS_CHECK_INTERVAL = 2
+
+# Conversation context management
+MAX_CONTEXT_TURNS = 6
+MAX_OBSERVATION_CHARS = 3000
+
+# Token budget management
+LOW_TOKEN_THRESHOLD = 80000
+CRITICAL_TOKEN_THRESHOLD = 30000
+
+
+def build_managed_context(
+    messages,
+    max_turns=MAX_CONTEXT_TURNS,
+    max_observation_chars=MAX_OBSERVATION_CHARS
+):
+    """Construct a bounded model context without changing the trajectory."""
+
+    if max_turns < 1:
+        raise ValueError("max_turns must be positive")
+
+    if max_observation_chars < 100:
+        raise ValueError("Observation limit is too small")
+
+    # Preserve the original system and task prompts.
+    initial_messages = messages[:2]
+
+    # Locate assistant turns. Each turn may contain one or
+    # more tool calls followed by their observations.
+    assistant_indices = [
+        index
+        for index, message in enumerate(messages)
+        if index >= 2
+        and message.get("role") == "assistant"
+    ]
+
+    # Retain complete recent interaction groups.
+    if len(assistant_indices) > max_turns:
+
+        start_index = assistant_indices[-max_turns]
+
+        recent_messages = messages[start_index:]
+
+    else:
+
+        recent_messages = messages[2:]
+
+    selected = initial_messages + recent_messages
+
+    managed = []
+
+    for message in selected:
+
+        # Copy the message so the original is preserved.
+        copied = dict(message)
+
+        if copied.get("role") == "tool":
+
+            content = copied.get("content", "")
+
+            if (
+                isinstance(content, str)
+                and len(content) > max_observation_chars
+            ):
+
+                marker = (
+                    "\n[Observation shortened by "
+                    "context manager. Re-read a focused "
+                    "section if necessary.]\n"
+                )
+
+                available = (
+                    max_observation_chars - len(marker)
+                )
+
+                head_size = available // 2
+                tail_size = available - head_size
+
+                copied["content"] = (
+                    content[:head_size]
+                    + marker
+                    + content[-tail_size:]
+                )
+
+        managed.append(copied)
+
+    return managed
+
+
+
+def count_generated_test_files(env, directory):
+    """Count generated pytest files without using the LLM."""
+
+    directory = shlex.quote(str(directory))
+
+    command = (
+        f"find {directory} -type f "
+        f"-name 'test_*.py' -print"
+    )
+
+    try:
+
+        result = env.execute({
+            "command": command
+        })
+
+        if result.get("returncode") != 0:
+            return None
+
+        return len([
+            line
+            for line in result.get("output", "").splitlines()
+            if line.strip()
+        ])
+
+    except Exception:
+        return None
+
+
+
+class ControlledTestingAgent(DefaultAgent):
+    """Testing agent with managed context and progress controls."""
+
+    def __init__(self, *args, **kwargs):
+
+        super().__init__(*args, **kwargs)
+
+        self.control_events = []
+
+        self.low_budget_warning_sent = False
+        self.critical_budget_warning_sent = False
+
+        self.context_statistics = []
+
+    def add_control_message(self, content):
+        """Add an execution-time instruction to the agent."""
+
+        message = self.model.format_message(
+            role="user",
+            content=content
+        )
+
+        self.add_messages(message)
+
+        self.control_events.append({
+            "model_calls": self.n_calls,
+            "message": content,
+            "tokens_left": getattr(
+                self.model,
+                "tokens_left",
+                None
+            )
+        })
+
+    def monitor_progress(self):
+        """Intervene when exploration delays test generation."""
+
+        directory = self.extra_template_vars.get(
+            "new_tests_dir",
+            "tests_new"
+        )
+
+        calls = self.n_calls
+
+        if calls < INITIAL_EXPLORATION_LIMIT:
+            return
+
+        if (
+            calls - INITIAL_EXPLORATION_LIMIT
+        ) % PROGRESS_CHECK_INTERVAL != 0:
+            return
+
+        test_files = count_generated_test_files(
+            self.env,
+            directory
+        )
+
+        if test_files == 0:
+
+            self.add_control_message(
+                f"PROGRESS CONTROL: You have completed "
+                f"{calls} model calls but have not written "
+                f"any pytest test files. "
+                f"Stop broad project exploration. "
+                f"Use the documentation and analysis "
+                f"already available to select one well-supported "
+                f"testing target. "
+                f"Your next action should create a meaningful "
+                f"test_*.py file in {directory}. "
+                f"Write a small batch of specification-supported "
+                f"tests, then validate them before exploring "
+                f"another target."
+            )
+
+    def monitor_budget(self):
+        """Adapt priorities to the remaining course token budget."""
+
+        remaining = getattr(
+            self.model,
+            "tokens_left",
+            None
+        )
+
+        if remaining is None or remaining <= 0:
+            return
+
+        if remaining <= CRITICAL_TOKEN_THRESHOLD:
+
+            if not self.critical_budget_warning_sent:
+
+                self.critical_budget_warning_sent = True
+
+                self.add_control_message(
+                    f"CRITICAL TOKEN BUDGET: Approximately "
+                    f"{remaining} tokens remain. "
+                    f"Do not perform broad source exploration. "
+                    f"Preserve existing meaningful tests. "
+                    f"If no tests exist, immediately write "
+                    f"a small specification-supported test file. "
+                    f"Otherwise prioritize validation, "
+                    f"essential corrections and submission. "
+                    f"Submit before the remaining budget expires."
+                )
+
+        elif remaining <= LOW_TOKEN_THRESHOLD:
+
+            if not self.low_budget_warning_sent:
+
+                self.low_budget_warning_sent = True
+
+                self.add_control_message(
+                    f"LOW TOKEN BUDGET: Approximately "
+                    f"{remaining} tokens remain. "
+                    f"Prioritize executable tests over further "
+                    f"exploration. Write any remaining "
+                    f"high-confidence tests, validate them "
+                    f"and prepare for submission."
+                )
+
+    def step(self):
+        """Monitor progress before the normal agent step."""
+
+        self.monitor_progress()
+
+        self.monitor_budget()
+
+        return super().step()
+
+    def query(self):
+        """Query the course model using bounded context."""
+
+        full_messages = self.messages
+
+        managed_messages = build_managed_context(
+            full_messages
+        )
+
+        managed_length = len(managed_messages)
+
+        full_chars = sum(
+            len(str(message.get("content", "")))
+            for message in full_messages
+        )
+
+        managed_chars = sum(
+            len(str(message.get("content", "")))
+            for message in managed_messages
+        )
+
+        self.context_statistics.append({
+            "call": self.n_calls + 1,
+            "full_messages": len(full_messages),
+            "managed_messages": managed_length,
+            "full_characters": full_chars,
+            "managed_characters": managed_chars,
+            "tokens_left_before_call": getattr(
+                self.model,
+                "tokens_left",
+                None
+            )
+        })
+
+        # Temporarily expose the managed context to
+        # the inherited query implementation.
+        self.messages = managed_messages
+
+        try:
+
+            # Preserve DefaultAgent's step limits,
+            # cost accounting and course model access.
+            return super().query()
+
+        finally:
+
+            # Retain messages added by the inherited query.
+            new_messages = self.messages[managed_length:]
+
+            # Restore the original full trajectory.
+            self.messages = full_messages
+
+            self.messages.extend(new_messages)
+
+    def serialize(self, *extra_dicts):
+        """Preserve additional architectural measurements."""
+
+        return super().serialize(
+            *extra_dicts,
+            {
+                "hybrid_control": {
+                    "control_events": self.control_events,
+                    "context_statistics":
+                        self.context_statistics,
+                    "configuration": {
+                        "initial_exploration_limit":
+                            INITIAL_EXPLORATION_LIMIT,
+                        "progress_check_interval":
+                            PROGRESS_CHECK_INTERVAL,
+                        "max_context_turns":
+                            MAX_CONTEXT_TURNS,
+                        "max_observation_chars":
+                            MAX_OBSERVATION_CHARS,
+                        "low_token_threshold":
+                            LOW_TOKEN_THRESHOLD,
+                        "critical_token_threshold":
+                            CRITICAL_TOKEN_THRESHOLD
+                    }
+                }
+            }
+        )
+
 
 def solve(task, model, env) -> None:
 
@@ -231,7 +563,7 @@ def solve(task, model, env) -> None:
     )
 
     # Phase 6: Initialize LLM agent
-    agent = DefaultAgent(
+    agent = ControlledTestingAgent(
         model,
         env,
         system_template=prompts["system_template"],
@@ -240,6 +572,7 @@ def solve(task, model, env) -> None:
         cost_limit=0,
         output_path=task.trajectory_path,
     )
+
 
     # Phase 7: Generate targeted tests
     agent.run(

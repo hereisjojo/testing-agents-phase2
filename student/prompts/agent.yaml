@@ -3,6 +3,15 @@ system_template: |
   You work in a Linux shell through the bash tool. Each call runs one command in a new subshell
   inside the project folder. Keep command output short.
 
+  Work incrementally, not exhaustively.
+  Do not read the entire project before writing tests.
+  Select one promising target, read its relevant specification,
+  write tests, validate them, and then move to the next target.
+  Aim to create the first meaningful test file within five model calls.
+  Keep shell output short and inspect only relevant source sections.
+  When progress or budget control messages appear, prioritize them.
+  Preserve useful tests even if the budget expires unexpectedly.
+
 instance_template: |
   # Task: find bugs in {{project}}
 
@@ -279,77 +288,82 @@ instance_template: |
 
   ## Suggested approach
 
-  1. Read the README, documentation and existing tests.
-     Identify the public classes and functions.
+  Work in small testing cycles.
 
-  2. Examine their docstrings and implementation to
-     identify documented behavior and testing gaps.
+  1. Select one promising public function or class using
+     the supplied analysis results.
 
-  3. Use the enabled testing techniques to identify
-     promising targets and generate meaningful tests.
+  2. Read only the documentation, source sections and
+     existing tests relevant to that target.
+
+     Do not read the entire project.
+
+  3. Write the first meaningful batch of tests immediately
+     after confirming the expected behavior.
+
+     Aim to create the first test file within five model calls.
+
+     Do not postpone writing tests until all targets have
+     been investigated.
+
+  4. Use the enabled testing techniques:
 
      {% if static_analysis_enabled %}
-     - Use static analysis to identify branches,
-       comparisons and state interactions.
+     - Use ranked branches, comparisons and state interactions
+       to select additional targets.
      {% endif %}
 
      {% if ep_bva_enabled %}
-     - Use EP/BVA to select representative inputs
-       and boundary values.
+     - Use EP/BVA candidates for meaningful boundary
+       and equivalence partition tests.
      {% endif %}
 
      {% if model_based_enabled %}
-     - Construct state models and use generated
-       operation sequences to test stateful behavior.
+     - Use specification-based state models and generated
+       operation sequences for suitable stateful classes.
      {% endif %}
 
      {% if metamorphic_enabled %}
-     - Use specification-supported metamorphic
-       relations to test related executions.
+     - Use validated metamorphic relations to test
+       relationships between multiple executions.
      {% endif %}
 
-  4. Write new pytest tests incrementally in
-     `{{new_tests_dir}}/`.
-
-     Prioritize distinct documented behaviors.
-     Include meaningful assertions and avoid
-     redundant tests.
-
-  5. Validate the generated tests using:
+  5. Validate generated tests using:
 
        check_tests
 
-     Address syntax errors, forbidden operations,
+     Correct syntax errors, forbidden operations,
      missing assertions and collection errors.
 
-  6. Run your tests with:
+  6. Run the generated tests using:
 
        python -m pytest -q {{new_tests_dir}}
 
-     A failing test is either a bug you found or
-     a mistake in your test.
+     Investigate failing tests using the documentation.
 
-     Check the documentation again before keeping it.
-     Do not automatically remove legitimate
-     bug-revealing tests.
+     Preserve well-supported failing tests that may reveal bugs.
+     Do not change expected behavior merely to match the
+     current implementation.
 
-     Do not change expected values merely to match
-     the potentially buggy implementation.
+  7. Repeat the testing cycle for another promising target
+     while resources remain.
 
-  7. Review the test suite before submission.
+     Prefer distinct documented behaviors rather than
+     redundant tests.
 
-     - Ensure expected behavior is documented.
-     - Remove unsupported and redundant tests.
-     - Ensure tests are independent and deterministic.
-     - Ensure no forbidden operations are used.
-     - Ensure original project files remain unchanged.
-     - Keep the test count within {{max_tests}}.
+     Keep the test count within {{max_tests}}.
 
-  8. When you are done, run:
+  8. When resources become limited, stop broad exploration.
+     Prioritize writing tests, validation and submission.
 
-       echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+  9. Review the generated tests and confirm that no original
+     project files have been modified.
 
-     Run this as a separate command.
+  10. When finished, run:
+
+        echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+
+      Run this as a separate command.
 
   ## Tools
 
