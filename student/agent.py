@@ -24,12 +24,16 @@ from minisweagent.agents.default import DefaultAgent
 
 # Testing technique configuration
 ENABLE_STATIC_ANALYSIS = True
-ENABLE_EP_BVA = False
+ENABLE_EP_BVA = True
 ENABLE_MODEL_BASED = False
 ENABLE_METAMORPHIC = False
 
 # Static analysis configuration
 STATIC_ANALYSIS_TOP_K = 25
+
+# EP/BVA configuration
+EP_BVA_TOP_K = 10
+EP_BVA_MAX_CANDIDATES = 15
 
 
 def run_static_analysis(task, env) -> str:
@@ -67,6 +71,47 @@ def run_static_analysis(task, env) -> str:
         )
 
 
+def run_ep_bva(task, env) -> str:
+    """Generate targeted EP/BVA candidates."""
+
+    if not ENABLE_EP_BVA:
+        return "EP/BVA is disabled."
+
+    package = shlex.quote(str(task.package))
+
+    command = (
+        f"ep_bva --from-source {package} "
+        f"--top {EP_BVA_TOP_K} "
+        f"--summary "
+        f"--max-candidates {EP_BVA_MAX_CANDIDATES}"
+    )
+
+    try:
+        result = env.execute({
+            "command": command
+        })
+
+        if result.get("returncode") != 0:
+            return (
+                "EP/BVA analysis failed. "
+                "Continue with manual input analysis."
+            )
+
+        output = json.loads(result["output"])
+
+        return json.dumps(
+            output,
+            separators=(",", ":")
+        )
+
+    except Exception as error:
+        return (
+            f"EP/BVA unavailable: {error}. "
+            "Continue with manual input analysis."
+        )
+
+
+
 def solve(task, model, env) -> None:
 
     # Phase 1: Load agent prompts
@@ -75,12 +120,17 @@ def solve(task, model, env) -> None:
         .read_text()
     )
 
-    # Phase 2: Perform static analysis
+    # Phase 2: Static analysis
     static_analysis_results = run_static_analysis(
         task, env
     )
 
-    # Phase 3: Initialize the LLM agent
+    # Phase 3: Equivalence partitioning and BVA
+    ep_bva_results = run_ep_bva(
+        task, env
+    )
+
+    # Phase 4: Initialize the LLM agent
     agent = DefaultAgent(
         model,
         env,
@@ -91,7 +141,7 @@ def solve(task, model, env) -> None:
         output_path=task.trajectory_path,
     )
 
-    # Phase 4: Generate targeted tests
+    # Phase 5: Generate targeted tests
     agent.run(
         project=task.project,
         package=task.package,
@@ -100,5 +150,6 @@ def solve(task, model, env) -> None:
         max_tests=task.max_tests,
         tools=task.tools,
         static_analysis=static_analysis_results,
+        ep_bva=ep_bva_results,
     )
-
+    

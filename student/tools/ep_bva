@@ -1,0 +1,1266 @@
+#!/usr/bin/env python3
+"""Generate equivalence partitions and boundary test candidates."""
+
+import argparse
+import json
+import math
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
+MAX_COLLECTION_LENGTH = 1000
+
+ORIGIN_WEIGHTS = {
+    "numeric_bva": 5,
+    "length_ep_bva": 5,
+    "numeric_ep": 4,
+    "nullable": 3,
+    "categorical:empty": 3,
+    "categorical:duplicates": 3,
+    "categorical:singleton": 2,
+    "categorical:zero": 2,
+    "categorical:true": 2,
+    "categorical:false": 2
+}
+
+def generate_boundary_values(
+    boundary,
+    value_type="int",
+    step=None
+):
+    """Generate values below, at and above a boundary."""
+
+    if value_type == "int":
+
+        if type(boundary) is not int:
+            raise ValueError("Expected an integer boundary")
+
+        step = 1 if step is None else step
+
+        if type(step) is not int or step <= 0:
+            raise ValueError(
+                "Integer step must be a positive integer"
+            )
+
+        below = boundary - step
+        above = boundary + step
+
+    elif value_type == "float":
+
+        boundary = float(boundary)
+
+        if not math.isfinite(boundary):
+            raise ValueError("Boundary must be finite")
+
+        if step is None:
+
+            below = math.nextafter(
+                boundary, -math.inf
+            )
+
+            above = math.nextafter(
+                boundary, math.inf
+            )
+
+        else:
+
+            if not math.isfinite(step) or step <= 0:
+                raise ValueError(
+                    "Float step must be positive and finite"
+                )
+
+            below = boundary - step
+            above = boundary + step
+
+            # Handle floating-point rounding.
+            if below == boundary:
+                below = math.nextafter(
+                    boundary, -math.inf
+                )
+
+            if above == boundary:
+                above = math.nextafter(
+                    boundary, math.inf
+                )
+
+    else:
+        raise ValueError("Unsupported value type")
+
+    candidates = [
+        {
+            "value": below,
+            "position": "below"
+        },
+        {
+            "value": boundary,
+            "position": "at"
+        },
+        {
+            "value": above,
+            "position": "above"
+        }
+    ]
+
+    return [
+        candidate
+        for candidate in candidates
+        if value_type == "int"
+        or math.isfinite(candidate["value"])
+    ]
+
+
+
+def generate_equivalence_partitions(
+    boundaries,
+    value_type="int"
+):
+    """Generate representative values from numeric partitions."""
+
+    if value_type not in ("int", "float"):
+        raise ValueError("Unsupported value type")
+
+    if value_type == "int":
+        if any(type(b) is not int for b in boundaries):
+            raise ValueError("Expected integer boundaries")
+    else:
+        boundaries = [float(b) for b in boundaries]
+
+        if not all(math.isfinite(b) for b in boundaries):
+            raise ValueError("Boundaries must be finite")
+
+    boundaries = sorted(set(boundaries))
+
+    if not boundaries:
+        return []
+
+    partitions = []
+
+    # Partition below the first boundary.
+    first = boundaries[0]
+
+    below = (
+        first - 1
+        if value_type == "int"
+        else math.nextafter(first, -math.inf)
+    )
+
+    if value_type == "int" or math.isfinite(below):
+        partitions.append({
+            "kind": "below",
+            "lower": None,
+            "upper": first,
+            "representative": below
+        })
+
+    for index, boundary in enumerate(boundaries):
+
+        # Singleton partition at each threshold.
+        partitions.append({
+            "kind": "at_boundary",
+            "lower": boundary,
+            "upper": boundary,
+            "representative": boundary
+        })
+
+        # Partition between consecutive boundaries.
+        if index + 1 < len(boundaries):
+
+            next_boundary = boundaries[index + 1]
+
+            if value_type == "int":
+                representative = (
+                    boundary + next_boundary
+                ) // 2
+            else:
+                representative = (
+                    boundary / 2 + next_boundary / 2
+                )
+
+                if representative <= boundary:
+                    representative = math.nextafter(
+                        boundary, math.inf
+                    )
+
+            # Only add non-empty partitions.
+            if boundary < representative < next_boundary:
+
+                partitions.append({
+                    "kind": "between",
+                    "lower": boundary,
+                    "upper": next_boundary,
+                    "representative": representative
+                })
+
+    # Partition above the final boundary.
+    last = boundaries[-1]
+
+    above = (
+        last + 1
+        if value_type == "int"
+        else math.nextafter(last, math.inf)
+    )
+
+    if value_type == "int" or math.isfinite(above):
+        partitions.append({
+            "kind": "above",
+            "lower": last,
+            "upper": None,
+            "representative": above
+        })
+
+    return partitions
+
+
+def generate_length_input(
+    length,
+    collection_type,
+    max_length=MAX_COLLECTION_LENGTH
+):
+    """Construct an input with the specified length."""
+
+    if type(length) is not int or length < 0:
+        raise ValueError(
+            "Length must be a non-negative integer"
+        )
+
+    if length > max_length:
+        raise ValueError(
+            f"Length exceeds maximum of {max_length}"
+        )
+
+    if collection_type == "str":
+
+        alphabet = "abcdefghijklmnopqrstuvwxyz"
+
+        value = "".join(
+            alphabet[i % len(alphabet)]
+            for i in range(length)
+        )
+
+    elif collection_type == "list":
+        value = list(range(length))
+
+    elif collection_type == "tuple":
+        value = tuple(range(length))
+
+    elif collection_type == "set":
+        value = set(range(length))
+
+    elif collection_type == "dict":
+        value = {
+            i: i for i in range(length)
+        }
+
+    else:
+        raise ValueError(
+            "Unsupported collection type"
+        )
+
+    return {
+        "length": length,
+        "type": collection_type,
+        "python_expression": repr(value)
+    }
+
+
+def generate_collection_candidates(
+    lengths,
+    collection_type,
+    max_length=MAX_COLLECTION_LENGTH
+):
+    """Generate collection inputs from EP/BVA lengths."""
+
+    candidates = []
+    skipped = []
+
+    for length in sorted(set(lengths)):
+
+        if length < 0:
+            skipped.append({
+                "length": length,
+                "reason": "Negative length"
+            })
+            continue
+
+        if length > max_length:
+            skipped.append({
+                "length": length,
+                "reason": "Exceeds maximum length"
+            })
+            continue
+
+        candidates.append(
+            generate_length_input(
+                length,
+                collection_type,
+                max_length
+            )
+        )
+
+    return {
+        "candidates": candidates,
+        "skipped": skipped
+    }
+
+
+def generate_categorical_partitions(
+    value_type,
+    include_none=False
+):
+    """Generate representative input categories."""
+
+    partitions = {
+        "str": [
+            ("empty", ""),
+            ("singleton", "a"),
+            ("alphabetic", "hello"),
+            ("numeric", "123"),
+            ("alphanumeric", "abc123"),
+            ("whitespace", "   "),
+            ("leading_whitespace", " hello"),
+            ("trailing_whitespace", "hello "),
+            ("uppercase", "HELLO"),
+            ("mixed_case", "Hello"),
+            ("special_characters", "!@#$"),
+            ("unicode", "café"),
+            ("newline", "hello\nworld")
+        ],
+
+        "list": [
+            ("empty", []),
+            ("singleton", [1]),
+            ("multiple", [1, 2, 3]),
+            ("duplicates", [1, 1, 2]),
+            ("all_equal", [1, 1, 1]),
+            ("ascending", [1, 2, 3, 4]),
+            ("descending", [4, 3, 2, 1]),
+            ("unsorted", [3, 1, 2]),
+            ("negative_values", [-3, -2, -1]),
+            ("mixed_signs", [-1, 0, 1]),
+            ("mixed_types", [1, "a", None]),
+            ("nested", [[1], [2]])
+        ],
+
+        "tuple": [
+            ("empty", ()),
+            ("singleton", (1,)),
+            ("multiple", (1, 2, 3)),
+            ("duplicates", (1, 1, 2)),
+            ("descending", (3, 2, 1)),
+            ("mixed_types", (1, "a", None))
+        ],
+
+        "set": [
+            ("empty", set()),
+            ("singleton", {1}),
+            ("multiple", {1, 2, 3}),
+            ("mixed_signs", {-1, 0, 1})
+        ],
+
+        "dict": [
+            ("empty", {}),
+            ("singleton", {"a": 1}),
+            ("multiple", {"a": 1, "b": 2}),
+            ("duplicate_values", {"a": 1, "b": 1}),
+            ("none_value", {"a": None}),
+            ("nested", {"a": {"b": 1}})
+        ],
+
+        "bool": [
+            ("false", False),
+            ("true", True)
+        ],
+
+        "int": [
+            ("negative", -10),
+            ("negative_one", -1),
+            ("zero", 0),
+            ("positive_one", 1),
+            ("positive", 10),
+            ("large_positive", 10**9)
+        ],
+
+        "float": [
+            ("negative", -10.5),
+            ("negative_fraction", -0.5),
+            ("zero", 0.0),
+            ("positive_fraction", 0.5),
+            ("positive", 10.5),
+            ("small_positive", 1e-9),
+            ("large_positive", 1e9)
+        ]
+    }
+
+    if value_type not in partitions:
+        raise ValueError(
+            f"Unsupported categorical type: {value_type}"
+        )
+
+    selected = list(partitions[value_type])
+
+    if include_none:
+        selected.append(("none", None))
+
+    return [
+        {
+            "partition": category,
+            "python_expression": repr(value)
+        }
+        for category, value in selected
+    ]
+
+
+def infer_parameter_types(annotation):
+    """Identify supported types from a type annotation."""
+
+    supported = {
+        "int", "float", "str", "bool",
+        "list", "tuple", "set", "dict"
+    }
+
+    aliases = {
+        "List": "list",
+        "Tuple": "tuple",
+        "Set": "set",
+        "Dict": "dict"
+    }
+
+    if not annotation:
+        return [], False
+
+    try:
+        tree = ast.parse(annotation, mode="eval").body
+
+        if isinstance(tree, ast.Constant):
+            if isinstance(tree.value, str):
+                tree = ast.parse(
+                    tree.value,
+                    mode="eval"
+                ).body
+
+    except (SyntaxError, ValueError):
+        return [], False
+
+    types = set()
+    nullable = False
+
+    def visit(node):
+
+        nonlocal nullable
+
+        if isinstance(node, ast.Constant):
+            if node.value is None:
+                nullable = True
+            return
+
+        if isinstance(node, ast.Name):
+            name = node.id
+
+        elif isinstance(node, ast.Attribute):
+            name = node.attr
+
+        else:
+            name = None
+
+        if name is not None:
+            name = aliases.get(name, name)
+
+            if name in supported:
+                types.add(name)
+
+            return
+
+        if isinstance(node, ast.Subscript):
+
+            base = ast.unparse(node.value).split(".")[-1]
+
+            if base == "Optional":
+                nullable = True
+                visit(node.slice)
+
+            elif base == "Union":
+                visit(node.slice)
+
+            elif base == "Annotated":
+                if isinstance(node.slice, ast.Tuple):
+                    visit(node.slice.elts[0])
+                else:
+                    visit(node.slice)
+
+            else:
+                visit(node.value)
+
+        elif isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.BitOr):
+                visit(node.left)
+                visit(node.right)
+
+        elif isinstance(node, ast.Tuple):
+            for element in node.elts:
+                visit(element)
+
+    visit(tree)
+
+    return sorted(types), nullable
+
+
+
+def extract_parameter_boundaries(function):
+    """Associate comparison thresholds with parameters."""
+
+    parameters = {
+        parameter["name"]: {
+            "numeric": set(),
+            "length": set()
+        }
+        for parameter in function.get("parameters", [])
+        if parameter["name"] not in ("self", "cls")
+    }
+
+    operators = {"<", "<=", ">", ">=", "==", "!="}
+
+    def associate(expression, constant):
+
+        if type(constant) not in (int, float):
+            return
+
+        if isinstance(constant, float):
+            if not math.isfinite(constant):
+                return
+
+        try:
+            node = ast.parse(
+                expression,
+                mode="eval"
+            ).body
+
+        except (SyntaxError, ValueError):
+            return
+
+        # Direct parameter comparison: age < 18
+        if isinstance(node, ast.Name):
+
+            if node.id in parameters:
+                parameters[node.id]["numeric"].add(
+                    constant
+                )
+
+        # Length comparison: len(items) < 5
+        elif isinstance(node, ast.Call):
+
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "len"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.Name)
+            ):
+
+                name = node.args[0].id
+
+                if (
+                    name in parameters
+                    and type(constant) is int
+                    and constant >= 0
+                ):
+                    parameters[name]["length"].add(
+                        constant
+                    )
+
+    # Extract all comparisons.
+    comparisons = function.get("comparisons")
+
+    # Compatibility with older static analysis results.
+    if comparisons is None:
+
+        comparisons = [
+            comparison
+            for branch in function.get("branches", [])
+            for comparison in branch.get("comparisons", [])
+        ]
+
+    for comparison in comparisons:
+
+        if comparison["operator"] not in operators:
+            continue
+
+        associate(
+            comparison["left"],
+            comparison["right_constant"]
+        )
+
+        associate(
+            comparison["right"],
+            comparison["left_constant"]
+        )
+
+    return {
+        name: {
+            "numeric": sorted(values["numeric"]),
+            "length": sorted(values["length"])
+        }
+        for name, values in parameters.items()
+    }
+
+
+def score_candidate(candidate):
+    """Calculate a heuristic candidate priority score."""
+
+    return sum(
+        ORIGIN_WEIGHTS.get(origin, 1)
+        for origin in set(candidate.get("origins", []))
+    )
+
+
+def prioritize_candidates(candidates):
+    """Rank candidates by their testing opportunities."""
+
+    ranked = []
+
+    for candidate in candidates:
+
+        ranked.append({
+            **candidate,
+            "priority_score": score_candidate(candidate)
+        })
+
+    return sorted(
+        ranked,
+        key=lambda candidate: -candidate["priority_score"]
+    )
+
+
+def analyze_parameters(function):
+    """Generate EP/BVA candidates for function parameters."""
+
+    boundary_map = extract_parameter_boundaries(
+        function
+    )
+
+    results = []
+
+    collection_types = {
+        "str", "list", "tuple", "set", "dict"
+    }
+
+    for parameter in function.get("parameters", []):
+
+        name = parameter["name"]
+
+        if name in ("self", "cls"):
+            continue
+
+        if parameter.get("kind") in (
+            "var_positional",
+            "var_keyword"
+        ):
+            continue
+
+        annotation = parameter.get("type")
+
+        types, nullable = infer_parameter_types(
+            annotation
+        )
+
+        boundaries = boundary_map.get(
+            name,
+            {"numeric": [], "length": []}
+        )
+
+        numeric = boundaries["numeric"]
+        lengths = boundaries["length"]
+
+        # Infer a possible type from numeric comparisons.
+        if not types and numeric:
+
+            if any(type(b) is float for b in numeric):
+                types = ["float"]
+            else:
+                types = ["int"]
+
+        candidates = {}
+
+        def add_candidate(expression, origin):
+
+            if expression not in candidates:
+                candidates[expression] = {
+                    "python_expression": expression,
+                    "origins": []
+                }
+
+            if origin not in candidates[
+                expression
+            ]["origins"]:
+
+                candidates[
+                    expression
+                ]["origins"].append(origin)
+
+        for value_type in types:
+
+            # Numeric boundary values and partitions.
+            if value_type in ("int", "float") and numeric:
+
+                usable = []
+
+                for boundary in numeric:
+
+                    if value_type == "int":
+
+                        if type(boundary) is int:
+                            usable.append(boundary)
+
+                        elif boundary.is_integer():
+                            usable.append(int(boundary))
+
+                        else:
+                            usable.extend([
+                                math.floor(boundary),
+                                math.ceil(boundary)
+                            ])
+
+                    else:
+                        usable.append(float(boundary))
+
+                for boundary in sorted(set(usable)):
+
+                    for candidate in generate_boundary_values(
+                        boundary,
+                        value_type
+                    ):
+                        add_candidate(
+                            repr(candidate["value"]),
+                            "numeric_bva"
+                        )
+
+                for partition in generate_equivalence_partitions(
+                    usable,
+                    value_type
+                ):
+                    add_candidate(
+                        repr(partition["representative"]),
+                        "numeric_ep"
+                    )
+
+            # Collection length boundaries.
+            if value_type in collection_types and lengths:
+
+                candidate_lengths = set()
+
+                for boundary in lengths:
+
+                    for candidate in generate_boundary_values(
+                        boundary
+                    ):
+                        candidate_lengths.add(
+                            candidate["value"]
+                        )
+
+                for partition in generate_equivalence_partitions(
+                    lengths
+                ):
+                    candidate_lengths.add(
+                        partition["representative"]
+                    )
+
+                generated = generate_collection_candidates(
+                    candidate_lengths,
+                    value_type
+                )
+
+                for candidate in generated["candidates"]:
+                    add_candidate(
+                        candidate["python_expression"],
+                        "length_ep_bva"
+                    )
+
+            # Categorical representatives.
+            for candidate in generate_categorical_partitions(
+                value_type
+            ):
+                add_candidate(
+                    candidate["python_expression"],
+                    "categorical:" + candidate["partition"]
+                )
+
+        if nullable or parameter.get("default") == "None":
+            add_candidate("None", "nullable")
+
+        
+    if candidates:
+
+        ranked_candidates = prioritize_candidates(
+            list(candidates.values())
+        )
+
+        results.append({
+            "parameter": name,
+            "annotation": annotation,
+            "candidate_types": types,
+            "numeric_boundaries": numeric,
+            "length_boundaries": lengths,
+            "candidates": ranked_candidates,
+            "total_candidates": len(ranked_candidates)
+        })
+
+    return results
+
+
+def analyze_package(package, top=10):
+    """Run static analysis and generate targeted inputs."""
+
+    analyzer = Path(__file__).resolve().with_name(
+        "static_analysis"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(analyzer),
+            str(package),
+            "--top",
+            str(top)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+
+    if result.returncode != 0:
+        raise ValueError(
+            "Static analysis failed: "
+            + result.stderr[:500]
+        )
+
+    analysis = json.loads(result.stdout)
+
+    functions = {}
+
+    for file in analysis.get("files", []):
+
+        if file.get("status") != "success":
+            continue
+
+        path = file["file"]
+
+        for function in file.get("functions", []):
+
+            key = (
+                path,
+                function["name"],
+                function["line"]
+            )
+
+            functions[key] = function
+
+        for cls in file.get("classes", []):
+
+            for method in cls.get("methods", []):
+
+                name = (
+                    cls["name"] + "." + method["name"]
+                )
+
+                key = (
+                    path,
+                    name,
+                    method["line"]
+                )
+
+                functions[key] = method
+
+    targets = []
+
+    for target in analysis.get("ranked_targets", []):
+
+        key = (
+            target["file"],
+            target["name"],
+            target["line"]
+        )
+
+        function = functions.get(key)
+
+        if function is None:
+            continue
+
+        parameters = analyze_parameters(function)
+
+        if parameters:
+
+            targets.append({
+                "file": target["file"],
+                "function": target["name"],
+                "line": target["line"],
+                "priority_score": target["score"],
+                "parameters": parameters
+            })
+
+    return {
+        "technique": "static_guided_ep_bva",
+        "package": str(package),
+        "targets": targets,
+        "total_targets": len(targets),
+        "total_candidates": sum(
+            parameter["total_candidates"]
+            for target in targets
+            for parameter in target["parameters"]
+        )
+    }
+
+
+
+def summarize_analysis(analysis, max_candidates=15):
+    """Return a compact representation of EP/BVA results."""
+
+    targets = []
+
+    for target in analysis.get("targets", []):
+
+        parameters = []
+
+        for parameter in target["parameters"]:
+
+            selected = parameter["candidates"][
+                :max_candidates
+            ]
+
+            parameters.append({
+                "parameter": parameter["parameter"],
+                "types": parameter["candidate_types"],
+                "numeric_boundaries": (
+                    parameter["numeric_boundaries"]
+                ),
+                "length_boundaries": (
+                    parameter["length_boundaries"]
+                ),
+                "candidates": [
+                    candidate["python_expression"]
+                    for candidate in selected
+                ],
+                "total_candidates": (
+                    parameter["total_candidates"]
+                ),
+                "returned_candidates": len(selected)
+            })
+
+        targets.append({
+            "file": target["file"],
+            "function": target["function"],
+            "line": target["line"],
+            "priority_score": target["priority_score"],
+            "parameters": parameters
+        })
+
+    return {
+        "technique": analysis["technique"],
+        "package": analysis["package"],
+        "targets": targets,
+        "total_targets": len(targets),
+        "total_candidates": analysis["total_candidates"],
+        "returned_candidates": sum(
+            parameter["returned_candidates"]
+            for target in targets
+            for parameter in target["parameters"]
+        )
+    }
+
+
+def main() -> int:
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate numeric boundary test candidates."
+        )
+    )
+
+    parser.add_argument(
+        "boundaries",
+        nargs="*",
+        help="One or more numeric boundaries."
+    )
+
+    parser.add_argument(
+        "--type",
+        choices=["int", "float"],
+        default="int",
+        help="Numeric input type (default: int)."
+    )
+
+    parser.add_argument(
+        "--step",
+        default=None,
+        help="Optional positive boundary step size."
+    )
+
+    parser.add_argument(
+        "--mode",
+        choices=["ep", "bva", "both"],
+        default="both",
+        help="Testing technique to use (default: both)."
+    )
+
+    parser.add_argument(
+        "--collection",
+        choices=["str", "list", "tuple", "set", "dict"],
+        default=None,
+        help="Generate collection inputs using boundary lengths."
+    )
+
+    parser.add_argument(
+        "--max-length",
+        type=int,
+        default=MAX_COLLECTION_LENGTH,
+        help="Maximum generated collection length."
+    )
+
+    parser.add_argument(
+        "--categorical",
+        choices=[
+            "str", "list", "tuple", "set",
+            "dict", "bool", "int", "float"
+        ],
+        default=None,
+        help="Generate categorical input partitions."
+    )
+
+    parser.add_argument(
+        "--include-none",
+        action="store_true",
+        help="Include None as an additional candidate."
+    )
+
+    parser.add_argument(
+        "--from-source",
+        metavar="PACKAGE",
+        help="Generate EP/BVA candidates using static analysis."
+    )
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum static analysis targets to inspect."
+    )
+
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Return compact source analysis results."
+    )
+
+    parser.add_argument(
+        "--max-candidates",
+        type=int,
+        default=15,
+        help="Maximum candidates per parameter in summary mode."
+    )
+
+    args = parser.parse_args()
+
+    if args.max_candidates < 1:
+        parser.error(
+            "--max-candidates must be a positive integer"
+        )
+
+    if args.summary and not args.from_source:
+        parser.error(
+            "--summary requires --from-source"
+        )
+
+    if args.from_source:
+
+        if (
+            args.boundaries
+            or args.categorical
+            or args.collection
+            or args.step is not None
+            or args.include_none
+        ):
+            parser.error(
+                "--from-source must be used independently"
+            )
+
+        if args.top < 1:
+            parser.error(
+                "--top must be a positive integer"
+            )
+
+        try:
+            output = analyze_package(
+                args.from_source,
+                args.top
+            )
+
+            if args.summary:
+
+                output = summarize_analysis(
+                    output,
+                    args.max_candidates
+                )
+
+            print(json.dumps(
+                output,
+                indent=None if args.summary else 2,
+                allow_nan=False
+            ))
+
+        except (
+            ValueError,
+            OSError,
+            OverflowError,
+            subprocess.TimeoutExpired
+        ) as error:
+
+            parser.error(str(error))
+
+        return 0
+
+    if args.categorical:
+
+        if args.boundaries or args.collection or args.step is not None:
+            parser.error(
+                "Categorical mode cannot be combined with "
+                "numeric boundaries, collections or step sizes"
+            )
+
+        candidates = generate_categorical_partitions(
+            args.categorical,
+            args.include_none
+        )
+
+        output = {
+            "technique": "categorical_partitioning",
+            "input_type": args.categorical,
+            "partitions": candidates,
+            "total_candidates": len(candidates)
+        }
+
+        print(json.dumps(output, indent=2))
+
+        return 0
+
+    if args.include_none:
+        parser.error(
+            "--include-none requires --categorical"
+        )
+
+    if not args.boundaries:
+        parser.error(
+            "Provide numeric boundaries or use --categorical"
+        )
+
+    if args.collection and args.type != "int":
+        parser.error(
+            "Collection lengths require integer boundaries"
+        )
+
+    if args.max_length < 0:
+        parser.error(
+            "--max-length must be non-negative"
+        )
+
+    converter = int if args.type == "int" else float
+
+    try:
+
+        boundaries = [
+            converter(value)
+            for value in args.boundaries
+        ]
+
+        step = (
+            converter(args.step)
+            if args.step is not None
+            else None
+        )
+
+
+        results = []
+        partitions = []
+        unique_values = set()
+
+        # Boundary Value Analysis
+        if args.mode in ("bva", "both"):
+
+            for boundary in sorted(set(boundaries)):
+
+                candidates = generate_boundary_values(
+                    boundary,
+                    args.type,
+                    step
+                )
+
+                results.append({
+                    "boundary": boundary,
+                    "candidates": candidates
+                })
+
+                for candidate in candidates:
+                    unique_values.add(candidate["value"])
+
+        # Equivalence Partitioning
+        if args.mode in ("ep", "both"):
+
+            partitions = generate_equivalence_partitions(
+                boundaries,
+                args.type
+            )
+
+            for partition in partitions:
+                unique_values.add(
+                    partition["representative"]
+                )
+
+        technique_names = {
+            "ep": "equivalence_partitioning",
+            "bva": "boundary_value_analysis",
+            "both": "equivalence_partitioning_and_bva"
+        }
+
+        output = {
+            "technique": technique_names[args.mode],
+            "input_type": args.type,
+            "boundaries": results,
+            "partitions": partitions,
+            "unique_values": sorted(unique_values),
+            "total_candidates": len(unique_values)
+        }
+
+        if args.collection:
+
+            collection_results = generate_collection_candidates(
+                unique_values,
+                args.collection,
+                args.max_length
+            )
+
+            output["collection_type"] = args.collection
+
+            output["collection_candidates"] = (
+                collection_results["candidates"]
+            )
+
+            output["skipped_lengths"] = (
+                collection_results["skipped"]
+            )
+
+            output["total_collection_candidates"] = len(
+                collection_results["candidates"]
+            )
+
+        print(json.dumps(
+            output,
+            indent=2,
+            allow_nan=False
+        ))
+
+    except (ValueError, OverflowError) as error:
+        parser.error(str(error))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

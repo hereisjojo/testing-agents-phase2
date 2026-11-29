@@ -51,6 +51,40 @@ instance_template: |
   Do not ignore lower-ranked functions when they are
   necessary for testing other behavior.
 
+  ## Equivalence Partitioning and Boundary Value Analysis
+
+  The agent may provide automatically generated input
+  candidates using EP/BVA algorithms.
+
+  {{ep_bva}}
+
+  Use these candidates to design targeted pytest tests.
+
+  - Test values immediately below, at and above relevant
+    boundaries.
+  - Test representatives from distinct input partitions.
+  - Consider empty, singleton and populated collections.
+  - Consider duplicate values and different input ordering.
+  - Investigate nullable inputs only when supported by
+    the documented contract.
+  - Adapt generated collection elements to the actual
+    parameter requirements.
+  - Combine relevant inputs with appropriate values for
+    the other parameters.
+
+  Generated candidates are suggestions, not test oracles.
+  Confirm expected behavior using documentation, public
+  contracts and existing specification examples.
+
+  Do not assume that a boundary extracted from the
+  potentially buggy implementation is correct.
+
+  Do not generate tests solely because a candidate exists.
+  Prioritize meaningful, distinct and documented behavior.
+
+  Use the ep_bva tool to request additional candidates
+  when the supplied results are insufficient.
+
   ## Suggested approach
 
   1. Read the README and list the public classes and functions.

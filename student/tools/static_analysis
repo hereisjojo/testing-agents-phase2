@@ -246,6 +246,37 @@ def extract_exceptions(function_node: ast.AST) -> list[dict]:
     return exceptions
 
 
+def extract_all_comparisons(function_node: ast.AST) -> list[dict]:
+    """Extract comparisons throughout a function body."""
+
+    comparisons = []
+
+    for node in walk_function_body(function_node):
+
+        if not isinstance(node, ast.Compare):
+            continue
+
+        operands = [node.left] + list(node.comparators)
+
+        for left, operator, right in zip(
+            operands,
+            node.ops,
+            operands[1:]
+        ):
+            comparisons.append({
+                "line": node.lineno,
+                "left": ast.unparse(left),
+                "operator": COMPARISON_OPERATORS.get(
+                    type(operator),
+                    type(operator).__name__
+                ),
+                "right": ast.unparse(right),
+                "left_constant": numeric_constant(left),
+                "right_constant": numeric_constant(right)
+            })
+
+    return comparisons
+
 
 def extract_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict:
     """Extract useful information from a function or method."""
@@ -297,6 +328,7 @@ def extract_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict:
             "kind": "var_keyword"
         })
 
+    
     return {
         "name": node.name,
         "line": node.lineno,
@@ -306,6 +338,7 @@ def extract_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict:
                     if node.returns else None,
         "docstring": ast.get_docstring(node),
         "branches": extract_branches(node),
+        "comparisons": extract_all_comparisons(node),
         "state_access": extract_state_access(node),
         "exceptions": extract_exceptions(node)
     }
@@ -379,16 +412,17 @@ def score_function(function: dict) -> dict:
     exceptions = function.get("exceptions", [])
     state = function.get("state_access", {})
 
+    
     boundaries = set()
 
-    for branch in branches:
-        for comparison in branch["comparisons"]:
+    for comparison in function.get("comparisons", []):
 
-            for side in ("left", "right"):
-                value = comparison.get(f"{side}_constant")
+        for side in ("left", "right"):
 
-                if value is not None:
-                    boundaries.add(value)
+            value = comparison.get(f"{side}_constant")
+
+            if value is not None:
+                boundaries.add(value)
 
     breakdown = {
         "branches": len(branches) * 2,
