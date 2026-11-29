@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""Generate metamorphic testing candidates."""
+
+import argparse
+import json
+import math
+import ast
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+RELATIONS = {
+    "permutation": {
+        "description": "Reorder the input elements.",
+        "input_types": ["list", "tuple", "str"],
+        "expected_relation": "f(follow_up) == f(source)",
+        "precondition": (
+            "The operation must be independent of input order."
+        )
+    },
+
+    "duplication": {
+        "description": "Duplicate the input sequence.",
+        "input_types": ["list", "tuple", "str"],
+        "expected_relation": (
+            "The output changes according to the "
+            "documented repetition property."
+        ),
+        "precondition": (
+            "The operation must have a documented "
+            "relationship for repeated inputs."
+        )
+    },
+
+    "scaling": {
+        "description": "Multiply numeric input values by a factor.",
+        "input_types": ["int", "float", "list", "tuple"],
+        "expected_relation": (
+            "f(follow_up) == factor * f(source)"
+        ),
+        "precondition": (
+            "The function must be homogeneous of degree one "
+            "for the selected positive scaling factor."
+        )
+    },
+
+    "translation": {
+        "description": "Add a constant to numeric input values.",
+        "input_types": ["int", "float", "list", "tuple"],
+        "expected_relation": (
+            "f(follow_up) == f(source) + offset"
+        ),
+        "precondition": (
+            "The function must preserve additive translation "
+            "with the same offset."
+        )
+    },
+
+    "monotonicity": {
+        "description": "Increase numeric input values.",
+        "input_types": ["int", "float", "list", "tuple"],
+        "expected_relation": (
+            "f(follow_up) >= f(source)"
+        ),
+        "precondition": (
+            "The function must be monotonically "
+            "non-decreasing over the selected inputs."
+        )
+    },
+
+    "idempotence": {
+        "description": "Apply the operation to its own result.",
+        "input_types": [
+            "int", "float", "str", "list",
+            "tuple", "set", "dict", "bool"
+        ],
+        "expected_relation": "f(f(source)) == f(source)",
+        "precondition": (
+            "The function must be idempotent and its "
+            "output must be a valid input."
+        )
+    },
+
+    "round_trip": {
+        "description": "Apply an operation and its inverse.",
+        "input_types": [
+            "int", "float", "str", "list",
+            "tuple", "set", "dict", "bool"
+        ],
+        "expected_relation": "g(f(source)) == source",
+        "precondition": (
+            "A compatible inverse operation must exist "
+            "and preserve the selected input."
+        )
+    },
+
+    "decomposition": {
+        "description": "Split an input into two non-empty parts.",
+        "input_types": ["list", "tuple", "str"],
+        "expected_relation": (
+            "combine(f(part_a), f(part_b)) == f(source)"
+        ),
+        "precondition": (
+            "The operation must support a documented "
+            "composition rule."
+        )
+    }
+}
+
+
+RELATION_HINTS = {
+    "permutation": {
+        "sort", "sorted", "sum", "mean", "average",
+        "median", "min", "max", "count", "unique",
+        "aggregate", "unordered", "permutation"
+    },
+
+    "duplication": {
+        "sum", "count", "mean", "average",
+        "unique", "deduplicate", "repeat"
+    },
+
+    "scaling": {
+        "sum", "mean", "average", "min", "max",
+        "scale", "multiply", "norm", "linear"
+    },
+
+    "translation": {
+        "mean", "average", "median", "min",
+        "max", "translate", "offset"
+    },
+
+    "monotonicity": {
+        "sum", "mean", "average", "min", "max",
+        "increase", "monotonic", "distance"
+    },
+
+    "idempotence": {
+        "sort", "sorted", "normalize", "strip",
+        "clean", "unique", "deduplicate",
+        "lower", "upper", "round", "idempotent"
+    },
+
+    "round_trip": {
+        "encode", "decode", "serialize",
+        "deserialize", "compress", "decompress",
+        "encrypt", "decrypt", "parse", "format"
+    },
+
+    "decomposition": {
+        "sum", "count", "aggregate", "combine",
+        "merge", "split", "reduce", "concatenate"
+    }
+}
+
+
+def detect_input_type(value):
+    """Identify the exact supported Python input type."""
+
+    supported = {
+        int: "int",
+        float: "float",
+        str: "str",
+        list: "list",
+        tuple: "tuple",
+        set: "set",
+        dict: "dict",
+        bool: "bool"
+    }
+
+    return supported.get(type(value))
+
+
+def is_numeric(value):
+    """Check whether a value is a finite number."""
+
+    if type(value) is int:
+        return True
+
+    return (
+        type(value) is float
+        and math.isfinite(value)
+    )
+
+
+def transform_numeric(value, transformation):
+    """Apply a transformation to numeric values."""
+
+    if is_numeric(value):
+
+        result = transformation(value)
+
+        if not is_numeric(result):
+            raise ValueError(
+                "Transformation produced a non-finite value"
+            )
+
+        return result
+
+    if type(value) in (list, tuple):
+
+        if not value:
+            raise ValueError(
+                "Numeric collection cannot be empty"
+            )
+
+        if not all(is_numeric(item) for item in value):
+            raise ValueError(
+                "Collection must contain only numbers"
+            )
+
+        transformed = [
+            transform_numeric(item, transformation)
+            for item in value
+        ]
+
+        if type(value) is tuple:
+            return tuple(transformed)
+
+        return transformed
+
+    raise ValueError(
+        "Input does not support numeric transformation"
+    )
+
+
+def generate_metamorphic_case(
+    relation_name,
+    source,
+    factor=2,
+    offset=1
+):
+    """Generate a source and follow-up metamorphic case."""
+
+    if relation_name not in RELATIONS:
+        raise ValueError(
+            f"Unknown relation: {relation_name}"
+        )
+
+    relation = RELATIONS[relation_name]
+
+    input_type = detect_input_type(source)
+
+    if input_type not in relation["input_types"]:
+        raise ValueError(
+            f"{relation_name} does not support {input_type}"
+        )
+
+    case = {
+        "relation": relation_name,
+        "input_type": input_type,
+        "source": repr(source),
+        "follow_up": None,
+        "expected_relation": relation["expected_relation"],
+        "precondition": relation["precondition"],
+        "requires_specification_validation": True
+    }
+
+    if relation_name == "permutation":
+
+        follow_up = source[::-1]
+
+    elif relation_name == "duplication":
+
+        if not source:
+            raise ValueError(
+                "Duplication requires a non-empty input"
+            )
+
+        follow_up = source + source
+
+    elif relation_name == "scaling":
+
+        if not is_numeric(factor) or factor <= 1:
+            raise ValueError(
+                "Scaling factor must be finite and greater than one"
+            )
+
+        follow_up = transform_numeric(
+            source,
+            lambda value: value * factor
+        )
+
+        case["factor"] = factor
+
+    elif relation_name in (
+        "translation", "monotonicity"
+    ):
+
+        if not is_numeric(offset) or offset <= 0:
+            raise ValueError(
+                "Offset must be finite and positive"
+            )
+
+        follow_up = transform_numeric(
+            source,
+            lambda value: value + offset
+        )
+
+        case["offset"] = offset
+
+    elif relation_name == "idempotence":
+
+        case["follow_up_strategy"] = (
+            "Apply the function to its source output"
+        )
+
+        return case
+
+    elif relation_name == "round_trip":
+
+        case["follow_up_strategy"] = (
+            "Apply a documented inverse function "
+            "to the source output"
+        )
+
+        return case
+
+    elif relation_name == "decomposition":
+
+        if len(source) < 2:
+            raise ValueError(
+                "Decomposition requires at least two elements"
+            )
+
+        midpoint = len(source) // 2
+
+        case["follow_up"] = [
+            repr(source[:midpoint]),
+            repr(source[midpoint:])
+        ]
+
+        return case
+
+    else:
+        raise ValueError("Unsupported relation")
+
+    if follow_up == source:
+        raise ValueError(
+            "Transformation did not change the input"
+        )
+
+    case["follow_up"] = repr(follow_up)
+
+    return case
+
+
+def generate_metamorphic_cases(
+    source,
+    relations=None,
+    factor=2,
+    offset=1
+):
+    """Generate all applicable candidate transformations."""
+
+    if relations is None:
+        relations = list(RELATIONS)
+
+    cases = []
+    skipped = []
+
+    for relation_name in relations:
+
+        try:
+
+            case = generate_metamorphic_case(
+                relation_name,
+                source,
+                factor,
+                offset
+            )
+
+            cases.append(case)
+
+        except (ValueError, OverflowError) as error:
+
+            skipped.append({
+                "relation": relation_name,
+                "reason": str(error)
+            })
+
+    return {
+        "technique": "metamorphic_testing",
+        "source": repr(source),
+        "input_type": detect_input_type(source),
+        "total_cases": len(cases),
+        "cases": cases,
+        "skipped_relations": skipped
+    }
+
+
+def discover_relations(function_name, docstring, value_type):
+    """Rank candidate relations using type and semantic hints."""
+
+    text = (
+        function_name + " " + (docstring or "")
+    ).lower()
+
+    words = set(
+        re.findall(r"[a-z0-9]+", text)
+    )
+
+    candidates = []
+
+    for relation_name, relation in RELATIONS.items():
+
+        if value_type not in relation["input_types"]:
+            continue
+
+        matched_hints = (
+            words & RELATION_HINTS[relation_name]
+        )
+
+        score = 1 + 3 * len(matched_hints)
+
+        candidates.append({
+            "relation": relation_name,
+            "priority_score": score,
+            "matched_hints": sorted(matched_hints)
+        })
+
+    return sorted(
+        candidates,
+        key=lambda candidate: -candidate["priority_score"]
+    )
+
+
+
+def run_analysis_tool(tool_name, arguments):
+    """Execute an existing deterministic analysis tool."""
+
+    tool = Path(__file__).resolve().with_name(
+        tool_name
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(tool),
+            *arguments
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+
+    if result.returncode != 0:
+        raise ValueError(
+            f"{tool_name} failed: "
+            + result.stderr[:500]
+        )
+
+    return json.loads(result.stdout)
+
+
+def load_analysis(package, top=10, max_sources=10):
+    """Load static analysis and EP/BVA results."""
+
+    static_result = run_analysis_tool(
+        "static_analysis",
+        [str(package), "--top", str(top)]
+    )
+
+    ep_result = run_analysis_tool(
+        "ep_bva",
+        [
+            "--from-source", str(package),
+            "--top", str(top),
+            "--summary",
+            "--max-candidates", str(max_sources)
+        ]
+    )
+
+    return static_result, ep_result
+
+
+def build_function_index(static_analysis):
+    """Index functions and methods by source location."""
+
+    index = {}
+
+    for file in static_analysis.get("files", []):
+
+        if file.get("status") != "success":
+            continue
+
+        path = file["file"]
+
+        for function in file.get("functions", []):
+
+            key = (
+                path,
+                function["name"],
+                function["line"]
+            )
+
+            index[key] = function
+
+        for cls in file.get("classes", []):
+
+            for method in cls.get("methods", []):
+
+                qualified_name = (
+                    cls["name"] + "." + method["name"]
+                )
+
+                key = (
+                    path,
+                    qualified_name,
+                    method["line"]
+                )
+
+                index[key] = method
+
+    return index
+
+
+def parse_source_candidate(expression):
+    """Convert a bounded Python literal into a value."""
+
+    if not isinstance(expression, str):
+        raise ValueError("Candidate must be a string")
+
+    if len(expression) > 10000:
+        raise ValueError("Candidate expression is too large")
+
+    value = ast.literal_eval(expression)
+
+    if detect_input_type(value) is None:
+        raise ValueError("Unsupported candidate type")
+
+    if type(value) is float and not math.isfinite(value):
+        raise ValueError("Non-finite source value")
+
+    return value
+
+
+def generate_parameter_cases(
+    function_name,
+    function_info,
+    parameter,
+    max_cases=8
+):
+    """Generate ranked metamorphic cases for a parameter."""
+
+    cases = []
+    seen = set()
+
+    for expression in parameter.get("candidates", []):
+
+        try:
+            source = parse_source_candidate(expression)
+
+        except (
+            ValueError,
+            SyntaxError,
+            TypeError,
+            RecursionError,
+            OverflowError
+        ):
+            continue
+
+        value_type = detect_input_type(source)
+
+        ranked_relations = discover_relations(
+            function_name,
+            function_info.get("docstring"),
+            value_type
+        )
+
+        for relation in ranked_relations:
+
+            try:
+
+                case = generate_metamorphic_case(
+                    relation["relation"],
+                    source
+                )
+
+            except (ValueError, OverflowError):
+                continue
+
+            key = (
+                case["relation"],
+                case["source"],
+                json.dumps(case["follow_up"])
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            case["priority_score"] = (
+                relation["priority_score"]
+            )
+
+            case["matched_hints"] = (
+                relation["matched_hints"]
+            )
+
+            cases.append(case)
+
+    cases.sort(
+        key=lambda case: -case["priority_score"]
+    )
+
+    # First select distinct relation types.
+    selected = []
+    selected_relations = set()
+
+    for case in cases:
+
+        relation = case["relation"]
+
+        if relation in selected_relations:
+            continue
+
+        selected.append(case)
+
+        selected_relations.add(relation)
+
+        if len(selected) >= max_cases:
+            break
+
+    # Fill the remaining budget with other candidates.
+    if len(selected) < max_cases:
+
+        for case in cases:
+
+            if case in selected:
+                continue
+
+            selected.append(case)
+
+            if len(selected) >= max_cases:
+                break
+
+    return {
+        "parameter": parameter["parameter"],
+        "types": parameter.get("types", []),
+        "total_cases": len(cases),
+        "returned_cases": len(selected),
+        "cases": selected
+    }
+
+
+def analyze_package(
+    package,
+    top=10,
+    max_sources=10,
+    max_cases=8
+):
+    """Generate static-guided metamorphic testing cases."""
+
+    static_result, ep_result = load_analysis(
+        package,
+        top,
+        max_sources
+    )
+
+    function_index = build_function_index(
+        static_result
+    )
+
+    targets = []
+
+    for target in ep_result.get("targets", []):
+
+        key = (
+            target["file"],
+            target["function"],
+            target["line"]
+        )
+
+        function_info = function_index.get(key)
+
+        if function_info is None:
+            continue
+
+        # Skip constructors.
+        if function_info["name"] == "__init__":
+            continue
+
+        access = function_info.get(
+            "state_access", {}
+        )
+
+        may_modify_state = bool(
+            access.get("writes")
+            or access.get("potential_mutations")
+        )
+
+        # Prefer operations without detected state changes.
+        if may_modify_state:
+            continue
+
+        parameters = []
+
+        for parameter in target.get("parameters", []):
+
+            result = generate_parameter_cases(
+                target["function"],
+                function_info,
+                parameter,
+                max_cases
+            )
+
+            if result["returned_cases"]:
+                parameters.append(result)
+
+        if not parameters:
+            continue
+
+        targets.append({
+            "file": target["file"],
+            "function": target["function"],
+            "line": target["line"],
+            "priority_score": target["priority_score"],
+            "parameters": parameters
+        })
+
+    return {
+        "technique": "static_guided_metamorphic_testing",
+        "package": str(package),
+        "total_targets": len(targets),
+        "total_cases": sum(
+            parameter["total_cases"]
+            for target in targets
+            for parameter in target["parameters"]
+        ),
+        "returned_cases": sum(
+            parameter["returned_cases"]
+            for target in targets
+            for parameter in target["parameters"]
+        ),
+        "targets": targets
+    }
+
+
+def summarize_analysis(analysis):
+    """Compress automatically generated metamorphic cases."""
+
+    targets = []
+
+    for target in analysis["targets"]:
+
+        parameters = []
+
+        for parameter in target["parameters"]:
+
+            cases = []
+
+            for case in parameter["cases"]:
+
+                compact = {
+                    "relation": case["relation"],
+                    "source": case["source"],
+                    "follow_up": case["follow_up"],
+                    "score": case["priority_score"]
+                }
+
+                for field in (
+                    "factor",
+                    "offset",
+                    "follow_up_strategy"
+                ):
+
+                    if field in case:
+                        compact[field] = case[field]
+
+                cases.append(compact)
+
+            parameters.append({
+                "parameter": parameter["parameter"],
+                "types": parameter["types"],
+                "total_cases": parameter["total_cases"],
+                "returned_cases": parameter["returned_cases"],
+                "cases": cases
+            })
+
+        targets.append({
+            **target,
+            "parameters": parameters
+        })
+
+    return {
+        **analysis,
+        "requires_specification_validation": True,
+        "targets": targets
+    }
+
+
+
+def main() -> int:
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate metamorphic testing candidates "
+            "using deterministic input transformations."
+        )
+    )
+
+    modes = parser.add_mutually_exclusive_group(
+        required=True
+    )
+
+    modes.add_argument(
+        "--list-relations",
+        action="store_true",
+        help="Display supported metamorphic relations."
+    )
+
+    modes.add_argument(
+        "--input",
+        metavar="JSON",
+        help="Source input encoded as JSON."
+    )
+
+    modes.add_argument(
+        "--from-source",
+        metavar="PACKAGE",
+        help="Generate metamorphic cases from source analysis."
+    )
+
+    parser.add_argument(
+        "--relation",
+        choices=list(RELATIONS),
+        action="append",
+        help="Select a relation; may be supplied repeatedly."
+    )
+
+    parser.add_argument(
+        "--factor",
+        type=float,
+        default=2,
+        help="Numeric scaling factor."
+    )
+
+    parser.add_argument(
+        "--offset",
+        type=float,
+        default=1,
+        help="Numeric translation offset."
+    )
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum static analysis targets."
+    )
+
+    parser.add_argument(
+        "--max-sources",
+        type=int,
+        default=10,
+        help="Maximum source inputs per parameter."
+    )
+
+    parser.add_argument(
+        "--max-cases",
+        type=int,
+        default=8,
+        help="Maximum metamorphic cases per parameter."
+    )
+
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Return compact source analysis results."
+    )
+
+    args = parser.parse_args()
+
+    if min(
+        args.top,
+        args.max_sources,
+        args.max_cases
+    ) < 1:
+
+        parser.error(
+            "Analysis limits must be positive integers"
+        )
+
+    if args.summary and not args.from_source:
+        parser.error("--summary requires --from-source")
+
+    if args.from_source:
+
+        if args.relation:
+            parser.error(
+                "--relation is only supported with --input"
+            )
+
+        try:
+
+            output = analyze_package(
+                args.from_source,
+                args.top,
+                args.max_sources,
+                args.max_cases
+            )
+
+            if args.summary:
+                output = summarize_analysis(output)
+
+            print(json.dumps(
+                output,
+                indent=None if args.summary else 2,
+                allow_nan=False
+            ))
+
+        except (
+            ValueError,
+            OSError,
+            OverflowError,
+            subprocess.TimeoutExpired
+        ) as error:
+
+            parser.error(str(error))
+
+        return 0
+
+    if args.list_relations:
+
+        print(json.dumps({
+            "technique": "metamorphic_testing",
+            "total_relations": len(RELATIONS),
+            "relations": RELATIONS
+        }, indent=2))
+
+        return 0
+
+    try:
+
+        source = json.loads(args.input)
+
+        # Preserve integer transformations when possible.
+        factor = args.factor
+        offset = args.offset
+
+        if math.isfinite(factor) and float(factor).is_integer():
+            factor = int(factor)
+
+        if math.isfinite(offset) and float(offset).is_integer():
+            offset = int(offset)
+
+        output = generate_metamorphic_cases(
+            source,
+            args.relation,
+            factor,
+            offset
+        )
+
+        print(json.dumps(
+            output,
+            indent=2,
+            allow_nan=False
+        ))
+
+    except (ValueError, OverflowError) as error:
+
+        parser.error(str(error))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

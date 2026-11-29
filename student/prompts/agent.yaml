@@ -25,6 +25,8 @@ instance_template: |
   - Do not import os, sys, inspect, pathlib or similar modules in tests, and do not open files: the
     evaluator rejects any test file that could read the code.
 
+  {% if static_analysis_enabled %}
+
   ## Static analysis results
 
   The agent has automatically analyzed the project's source
@@ -51,6 +53,9 @@ instance_template: |
   Do not ignore lower-ranked functions when they are
   necessary for testing other behavior.
 
+  {% endif %}
+
+  {% if ep_bva_enabled %}
   ## Equivalence Partitioning and Boundary Value Analysis
 
   The agent may provide automatically generated input
@@ -85,6 +90,7 @@ instance_template: |
   Use the ep_bva tool to request additional candidates
   when the supplied results are insufficient.
 
+  {% endif %}
 
   {% if model_based_enabled %}
 
@@ -171,6 +177,103 @@ instance_template: |
     runtime coverage.
 
   Do not modify the target project's source files.
+
+  {% endif %}
+
+  {% if metamorphic_enabled %}
+
+  ## Metamorphic Testing
+
+  Automatically generated metamorphic testing candidates:
+
+  {{metamorphic}}
+
+  Metamorphic testing verifies relationships between
+  multiple executions rather than relying exclusively
+  on exact expected outputs.
+
+  Supported candidate relations include:
+
+  - Permutation:
+    Reordering inputs preserves the output when the
+    operation is order-independent.
+
+  - Duplication:
+    Repeating input elements produces a documented
+    relationship between the outputs.
+
+  - Scaling:
+    Multiplying inputs by a factor produces a
+    proportional output for homogeneous operations.
+
+  - Translation:
+    Adding an offset to inputs produces a documented
+    corresponding shift in the output.
+
+  - Monotonicity:
+    Increasing inputs does not decrease outputs when
+    the operation is monotonically non-decreasing.
+
+  - Idempotence:
+    Applying an operation to its own result does not
+    change that result.
+
+  - Round-trip:
+    Applying a compatible inverse operation recovers
+    the original input.
+
+  - Decomposition:
+    Combining results from input partitions produces
+    a result equivalent to processing the whole input.
+
+  Every generated relation is a hypothesis.
+
+  Before generating a metamorphic test:
+
+  1. Confirm the relation using documentation or a
+     clearly established public API contract.
+
+  2. Verify that both source and follow-up inputs
+     satisfy the function's input requirements.
+
+  3. Check all relation-specific preconditions.
+
+  4. Supply compatible arguments for other parameters.
+
+  5. Ensure that repeated calls are independent or
+     explicitly control the initial object state.
+
+  6. Prefer non-trivial inputs that exercise meaningful
+     behavior.
+
+  7. Use appropriate floating-point tolerances when
+     exact numerical equality is not guaranteed.
+
+  Do not assume a relation is correct merely because
+  it received a high priority score.
+
+  Do not assume that every numeric operation is linear,
+  monotonic or translation-preserving.
+
+  Do not assume that every collection operation is
+  order-independent.
+
+  Do not execute candidate expression strings using eval.
+
+  Translate appropriate candidates into ordinary
+  Python values in the generated pytest tests.
+
+  For additional transformations, use:
+
+    metamorphic --list-relations
+
+    metamorphic --input '[3, 1, 2]' --relation permutation
+
+  Combine metamorphic testing with direct assertions
+  when the exact expected behavior is documented.
+
+  Prioritize meaningful tests that can detect distinct
+  faults without introducing false alarms.
 
   {% endif %}
 
