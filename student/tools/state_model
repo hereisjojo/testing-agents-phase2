@@ -1,0 +1,1309 @@
+#!/usr/bin/env python3
+"""Discover stateful classes and generate state-based testing targets."""
+
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+from collections import deque
+
+def load_static_analysis(package):
+    """Obtain program information from the static analyzer."""
+
+    analyzer = Path(__file__).resolve().with_name(
+        "static_analysis"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(analyzer),
+            str(package)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+
+    if result.returncode != 0:
+        raise ValueError(
+            "Static analysis failed: "
+            + result.stderr[:500]
+        )
+
+    return json.loads(result.stdout)
+
+
+def classify_method(method):
+    """Classify a method based on detected state access."""
+
+    name = method["name"]
+
+    access = method.get("state_access", {})
+
+    reads = set(access.get("reads", []))
+    writes = set(access.get("writes", []))
+    mutations = set(
+        access.get("potential_mutations", [])
+    )
+
+    modified = writes | mutations
+
+    if name == "__init__":
+        role = "initializer"
+
+    elif reads and modified:
+        role = "mixed"
+
+    elif modified:
+        role = "mutator"
+
+    elif reads:
+        role = "observer"
+
+    else:
+        role = "independent"
+
+    return {
+        "name": name,
+        "line": method["line"],
+        "role": role,
+        "reads": sorted(reads),
+        "writes": sorted(writes),
+        "potential_mutations": sorted(mutations),
+        "modified_state": sorted(modified),
+        "parameters": [
+            parameter
+            for parameter in method.get("parameters", [])
+            if parameter["name"] not in ("self", "cls")
+        ],
+        "guards": [
+            branch["condition"]
+            for branch in method.get("branches", [])
+        ],
+        "exceptions": [
+            exception["type"]
+            for exception in method.get("exceptions", [])
+        ],
+        "docstring": method.get("docstring")
+    }
+
+
+def build_state_dependencies(methods):
+    """Identify methods connected through shared state."""
+
+    dependencies = []
+
+    for source in methods:
+
+        modified = set(
+            source["modified_state"]
+        )
+
+        if not modified:
+            continue
+
+        for target in methods:
+
+            if target["role"] == "initializer":
+                continue
+
+            reads = set(target["reads"])
+
+            target_modified = set(
+                target["modified_state"]
+            )
+
+            shared_reads = modified & reads
+
+            shared_writes = modified & target_modified
+
+            if not shared_reads and not shared_writes:
+                continue
+
+            dependencies.append({
+                "source": source["name"],
+                "target": target["name"],
+                "write_read": sorted(shared_reads),
+                "write_write": sorted(shared_writes)
+            })
+
+    return dependencies
+
+
+def analyze_class(cls):
+    """Analyze stateful behavior and method dependencies."""
+
+    state_variables = set()
+    initialized_state = set()
+
+    state_changing_methods = []
+    state_reading_methods = []
+    observer_methods = []
+
+    methods = [
+        classify_method(method)
+        for method in cls.get("methods", [])
+    ]
+
+    for method in methods:
+
+        name = method["name"]
+
+        reads = set(method["reads"])
+
+        modified = set(
+            method["modified_state"]
+        )
+
+        state_variables.update(
+            reads | modified
+        )
+
+        if method["role"] == "initializer":
+
+            initialized_state.update(modified)
+
+            continue
+
+        if modified:
+            state_changing_methods.append(name)
+
+        if reads:
+            state_reading_methods.append(name)
+
+        if method["role"] == "observer":
+            observer_methods.append(name)
+
+    is_stateful = bool(
+        state_variables
+        and state_changing_methods
+    )
+
+    dependencies = build_state_dependencies(
+        methods
+    )
+
+    return {
+        "class": cls["name"],
+        "line": cls["line"],
+        "bases": cls.get("bases", []),
+        "is_stateful": is_stateful,
+        "state_variables": sorted(state_variables),
+        "initialized_state": sorted(initialized_state),
+        "state_changing_methods": (
+            state_changing_methods
+        ),
+        "state_reading_methods": (
+            state_reading_methods
+        ),
+        "observer_methods": observer_methods,
+        "methods": methods,
+        "dependencies": dependencies,
+        "total_methods": len(methods),
+        "total_dependencies": len(dependencies)
+    }
+
+
+def discover_stateful_classes(analysis):
+    """Discover candidate classes across a Python package."""
+
+    classes = []
+
+    for file in analysis.get("files", []):
+
+        if file.get("status") != "success":
+            continue
+
+        for cls in file.get("classes", []):
+
+            result = analyze_class(cls)
+
+            result["file"] = file["file"]
+
+            classes.append(result)
+
+    return classes
+
+
+def validate_model(model):
+    """Validate the structure of a finite-state model."""
+
+    errors = []
+
+    if not isinstance(model, dict):
+        return ["Model must be a JSON object"]
+
+    required_fields = {
+        "class",
+        "states",
+        "initial_state",
+        "operations",
+        "transitions"
+    }
+
+    missing = required_fields - set(model)
+
+    if missing:
+        return [
+            "Missing required fields: "
+            + ", ".join(sorted(missing))
+        ]
+
+    if (
+        not isinstance(model["class"], str)
+        or not model["class"]
+    ):
+        errors.append("Invalid class name")
+
+    states = model["states"]
+    operations = model["operations"]
+    transitions = model["transitions"]
+
+    if (
+        not isinstance(states, list)
+        or not states
+        or not all(
+            isinstance(state, str) and state
+            for state in states
+        )
+    ):
+        errors.append(
+            "States must be a non-empty list of strings"
+        )
+
+    if (
+        not isinstance(operations, list)
+        or not operations
+        or not all(
+            isinstance(operation, str) and operation
+            for operation in operations
+        )
+    ):
+        errors.append(
+            "Operations must be a non-empty list of strings"
+        )
+
+    if not isinstance(transitions, list):
+        errors.append(
+            "Transitions must be a list"
+        )
+
+    if errors:
+        return errors
+
+    if len(states) != len(set(states)):
+        errors.append("Duplicate states detected")
+
+    if len(operations) != len(set(operations)):
+        errors.append("Duplicate operations detected")
+
+    if model["initial_state"] not in states:
+        errors.append(
+            "Initial state is not in the state list"
+        )
+
+    transition_ids = set()
+
+    for index, transition in enumerate(transitions):
+
+        if not isinstance(transition, dict):
+            errors.append(
+                f"Transition {index} must be an object"
+            )
+            continue
+
+        required = {
+            "id",
+            "source",
+            "target",
+            "operation"
+        }
+
+        missing = required - set(transition)
+
+        if missing:
+            errors.append(
+                f"Transition {index} is missing: "
+                + ", ".join(sorted(missing))
+            )
+            continue
+
+        tid = transition["id"]
+
+        if not isinstance(tid, str) or not tid:
+            errors.append(
+                f"Transition {index} has an invalid ID"
+            )
+            continue
+
+        if tid in transition_ids:
+            errors.append(
+                f"Duplicate transition ID: {tid}"
+            )
+
+        transition_ids.add(tid)
+
+        if transition["source"] not in states:
+            errors.append(
+                f"{tid}: Unknown source state"
+            )
+
+        if transition["target"] not in states:
+            errors.append(
+                f"{tid}: Unknown target state"
+            )
+
+        if transition["operation"] not in operations:
+            errors.append(
+                f"{tid}: Unknown operation"
+            )
+
+        for field in ("guard", "expected_exception"):
+
+            value = transition.get(field)
+
+            if value is not None and not isinstance(value, str):
+                errors.append(
+                    f"{tid}: Invalid {field}"
+                )
+
+    observations = model.get("observations", {})
+
+    if not isinstance(observations, dict):
+        errors.append("Observations must be an object")
+
+    else:
+
+        for state, conditions in observations.items():
+
+            if state not in states:
+                errors.append(
+                    f"Observation references unknown state: {state}"
+                )
+
+            if (
+                not isinstance(conditions, list)
+                or not all(
+                    isinstance(condition, str)
+                    for condition in conditions
+                )
+            ):
+                errors.append(
+                    f"Invalid observations for state: {state}"
+                )
+
+    invariants = model.get("invariants", [])
+
+    if (
+        not isinstance(invariants, list)
+        or not all(
+            isinstance(invariant, str)
+            for invariant in invariants
+        )
+    ):
+        errors.append(
+            "Invariants must be a list of strings"
+        )
+
+    return errors
+
+
+def build_transition_graph(model):
+    """Construct an adjacency list from model transitions."""
+
+    graph = {
+        state: []
+        for state in model["states"]
+    }
+
+    for transition in model["transitions"]:
+
+        source = transition["source"]
+
+        graph[source].append(transition)
+
+    return graph
+
+
+def analyze_reachability(model):
+    """Identify graph-reachable states and transitions."""
+
+    graph = build_transition_graph(model)
+
+    initial_state = model["initial_state"]
+
+    visited_states = {initial_state}
+
+    visited_transitions = set()
+
+    queue = deque([initial_state])
+
+    while queue:
+
+        state = queue.popleft()
+
+        for transition in graph[state]:
+
+            visited_transitions.add(
+                transition["id"]
+            )
+
+            target = transition["target"]
+
+            if target not in visited_states:
+
+                visited_states.add(target)
+
+                queue.append(target)
+
+    all_states = set(model["states"])
+
+    all_transitions = {
+        transition["id"]
+        for transition in model["transitions"]
+    }
+
+    return {
+        "reachable_states": sorted(visited_states),
+        "unreachable_states": sorted(
+            all_states - visited_states
+        ),
+        "reachable_transitions": sorted(
+            visited_transitions
+        ),
+        "unreachable_transitions": sorted(
+            all_transitions - visited_transitions
+        ),
+        "total_states": len(all_states),
+        "total_transitions": len(all_transitions)
+    }
+
+
+def find_shortest_paths(model):
+    """Find shortest transition paths to reachable states."""
+
+    graph = build_transition_graph(model)
+
+    initial_state = model["initial_state"]
+
+    paths = {
+        initial_state: []
+    }
+
+    queue = deque([initial_state])
+
+    while queue:
+
+        state = queue.popleft()
+
+        for transition in graph[state]:
+
+            target = transition["target"]
+
+            if target not in paths:
+
+                paths[target] = (
+                    paths[state] + [transition]
+                )
+
+                queue.append(target)
+
+    return paths
+
+
+def build_test_sequence(model, path, sequence_id):
+    """Convert a transition path into a structured test sequence."""
+
+    steps = []
+    guarded_steps = []
+    exceptional_steps = []
+
+    observations = model.get("observations", {})
+
+    for index, transition in enumerate(path, start=1):
+
+        guard = transition.get("guard")
+
+        expected_exception = transition.get(
+            "expected_exception"
+        )
+
+        target = transition["target"]
+
+        step = {
+            "step": index,
+            "transition_id": transition["id"],
+            "source": transition["source"],
+            "target": target,
+            "operation": transition["operation"],
+            "guard": guard,
+            "expected_exception": expected_exception,
+            "expected_observations": observations.get(
+                target, []
+            )
+        }
+
+        steps.append(step)
+
+        if guard:
+            guarded_steps.append(index)
+
+        if expected_exception:
+            exceptional_steps.append(index)
+
+    return {
+        "sequence_id": sequence_id,
+        "class": model["class"],
+        "initial_state": model["initial_state"],
+        "initial_observations": observations.get(
+            model["initial_state"], []
+        ),
+        "final_state": (
+            path[-1]["target"]
+            if path else model["initial_state"]
+        ),
+        "length": len(path),
+        "operations": [
+            transition["operation"]
+            for transition in path
+        ],
+        "covered_transitions": sorted({
+            transition["id"]
+            for transition in path
+        }),
+        "guarded_steps": guarded_steps,
+        "exceptional_steps": exceptional_steps,
+        "requires_guard_validation": bool(
+            guarded_steps
+        ),
+        "invariants": model.get("invariants", []),
+        "steps": steps
+    }
+
+
+def generate_transition_sequences(
+    model,
+    max_depth=10,
+    max_sequences=10,
+    optimize=False
+):
+    """Generate candidate sequences targeting reachable transitions."""
+
+    errors = validate_model(model)
+
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    if max_depth < 1:
+        raise ValueError(
+            "Maximum depth must be positive"
+        )
+
+    shortest_paths = find_shortest_paths(model)
+
+    sequences = []
+    skipped_transitions = []
+
+    for transition in model["transitions"]:
+
+        source = transition["source"]
+
+        if source not in shortest_paths:
+
+            skipped_transitions.append({
+                "transition_id": transition["id"],
+                "reason": "Unreachable source state"
+            })
+
+            continue
+
+        path = (
+            shortest_paths[source] + [transition]
+        )
+
+        if len(path) > max_depth:
+
+            skipped_transitions.append({
+                "transition_id": transition["id"],
+                "reason": "Maximum depth exceeded"
+            })
+
+            continue
+
+        sequence = build_test_sequence(
+            model,
+            path,
+            f"seq_{transition['id']}"
+        )
+
+        sequence["target_transition"] = (
+            transition["id"]
+        )
+
+        sequences.append(sequence)
+
+    sequences.sort(
+        key=lambda sequence: sequence["length"]
+    )
+
+    original_count = len(sequences)
+
+    original_coverage = calculate_transition_coverage(
+        model,
+        sequences
+    )
+
+    if optimize:
+
+        sequences = select_test_sequences(
+            sequences,
+            max_sequences
+        )
+
+    selected_coverage = calculate_transition_coverage(
+        model,
+        sequences
+    )
+
+    return {
+        "technique": "model_based_testing",
+        "algorithm": "breadth_first_search",
+        "selection_algorithm": (
+            "greedy_set_cover" if optimize else None
+        ),
+        "class": model["class"],
+        "max_depth": max_depth,
+        "optimized": optimize,
+        "total_states": len(model["states"]),
+        "total_transitions": len(
+            model["transitions"]
+        ),
+        "original_sequences": original_count,
+        "total_sequences": len(sequences),
+        "removed_sequences": (
+            original_count - len(sequences)
+        ),
+        "original_coverage": original_coverage,
+        "selected_coverage": selected_coverage,
+        "skipped_transitions": skipped_transitions,
+        "sequences": sequences
+    }
+
+
+def calculate_transition_coverage(model, sequences):
+    """Calculate planned transition coverage."""
+
+    all_transitions = {
+        transition["id"]
+        for transition in model["transitions"]
+    }
+
+    planned_coverage = set()
+    unguarded_coverage = set()
+
+    for sequence in sequences:
+
+        covered = set(
+            sequence["covered_transitions"]
+        )
+
+        planned_coverage.update(covered)
+
+        # Only count the prefix before an unresolved guard.
+        for step in sequence["steps"]:
+
+            if step.get("guard"):
+                break
+
+            unguarded_coverage.add(
+                step["transition_id"]
+            )
+
+    total = len(all_transitions)
+
+    guarded_only = (
+        planned_coverage - unguarded_coverage
+    )
+
+    return {
+        "total_transitions": total,
+
+        "planned_transitions": sorted(
+            planned_coverage
+        ),
+
+        "uncovered_transitions": sorted(
+            all_transitions - planned_coverage
+        ),
+
+        "unguarded_transitions": sorted(
+            unguarded_coverage
+        ),
+
+        "requires_guard_validation": sorted(
+            guarded_only
+        ),
+
+        "planned_coverage_percentage": round(
+            100 * len(planned_coverage) / total, 2
+        ) if total else 0.0,
+
+        "unguarded_coverage_percentage": round(
+            100 * len(unguarded_coverage) / total, 2
+        ) if total else 0.0
+    }
+
+
+def select_test_sequences(sequences, max_sequences=10):
+    """Select sequences using greedy transition coverage."""
+
+    if max_sequences < 1:
+        raise ValueError(
+            "Maximum sequences must be positive"
+        )
+
+    remaining = list(sequences)
+
+    selected = []
+    covered = set()
+
+    while remaining and len(selected) < max_sequences:
+
+        def selection_key(sequence):
+
+            transitions = set(
+                sequence["covered_transitions"]
+            )
+
+            gain = len(
+                transitions - covered
+            )
+
+            return (
+                gain,
+                not sequence["requires_guard_validation"],
+                -sequence["length"]
+            )
+
+        best = max(
+            remaining,
+            key=selection_key
+        )
+
+        best_transitions = set(
+            best["covered_transitions"]
+        )
+
+        newly_covered = (
+            best_transitions - covered
+        )
+
+        # Stop if no remaining sequence adds coverage.
+        if not newly_covered:
+            break
+
+        selected.append({
+            **best,
+            "selection_rank": len(selected) + 1,
+            "newly_covered_transitions": sorted(
+                newly_covered
+            ),
+            "coverage_gain": len(newly_covered)
+        })
+
+        covered.update(best_transitions)
+
+        remaining.remove(best)
+
+    return selected
+
+
+def load_ep_bva_analysis(
+    package,
+    top=50,
+    max_candidates=10
+):
+    """Obtain candidate arguments from the EP/BVA engine."""
+
+    analyzer = Path(__file__).resolve().with_name(
+        "ep_bva"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(analyzer),
+            "--from-source",
+            str(package),
+            "--top",
+            str(top),
+            "--summary",
+            "--max-candidates",
+            str(max_candidates)
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60
+    )
+
+    if result.returncode != 0:
+
+        raise ValueError(
+            "EP/BVA analysis failed: "
+            + result.stderr[:500]
+        )
+
+    return json.loads(result.stdout)
+
+
+def build_operation_argument_map(
+    model,
+    ep_analysis
+):
+    """Match EP/BVA candidates to state model operations."""
+
+    class_name = model["class"]
+
+    operations = set(model["operations"])
+
+    argument_map = {}
+
+    source_file = model.get("file")
+
+    for target in ep_analysis.get("targets", []):
+
+        function_name = target["function"]
+
+        if "." not in function_name:
+            continue
+
+        owner, method_name = function_name.rsplit(
+            ".", 1
+        )
+
+        if owner != class_name:
+            continue
+
+        if method_name not in operations:
+            continue
+
+        if source_file is not None:
+
+            if (
+                Path(target["file"]).resolve()
+                != Path(source_file).resolve()
+            ):
+                continue
+
+        if method_name in argument_map:
+            raise ValueError(
+                f"Ambiguous method match: {function_name}. "
+                "Specify the model's source file."
+            )
+
+        arguments = []
+
+        for parameter in target.get("parameters", []):
+
+            arguments.append({
+                "parameter": parameter["parameter"],
+                "types": parameter.get("types", []),
+                "numeric_boundaries": parameter.get(
+                    "numeric_boundaries", []
+                ),
+                "length_boundaries": parameter.get(
+                    "length_boundaries", []
+                ),
+                "candidates": parameter.get(
+                    "candidates", []
+                )
+            })
+
+        argument_map[method_name] = arguments
+
+    return argument_map
+
+
+def enrich_sequences_with_arguments(
+    output,
+    argument_map
+):
+    """Attach candidate arguments to generated operations."""
+
+    total_steps = 0
+
+    enriched_steps = 0
+
+    for sequence in output.get("sequences", []):
+
+        for step in sequence.get("steps", []):
+
+            total_steps += 1
+
+            operation = step["operation"]
+
+            arguments = argument_map.get(
+                operation, []
+            )
+
+            step["argument_candidates"] = arguments
+
+            if arguments:
+                enriched_steps += 1
+
+    output["argument_integration"] = {
+        "enabled": True,
+        "operations_with_candidates": sorted(
+            argument_map
+        ),
+        "total_steps": total_steps,
+        "enriched_steps": enriched_steps
+    }
+
+    return output
+
+
+def summarize_stateful_classes(classes, top=10):
+    """Return ranked, compact stateful class information."""
+
+    ranked = []
+
+    for cls in classes:
+
+        score = (
+            3 * len(cls["state_changing_methods"])
+            + 2 * len(cls["observer_methods"])
+            + len(cls["state_variables"])
+            + cls["total_dependencies"]
+        )
+
+        ranked.append({
+            **cls,
+            "priority_score": score
+        })
+
+    ranked.sort(
+        key=lambda cls: (
+            -cls["priority_score"],
+            cls["file"],
+            cls["line"]
+        )
+    )
+
+    results = []
+
+    for cls in ranked[:top]:
+
+        methods = []
+
+        for method in cls["methods"]:
+
+            if method["role"] == "independent":
+                continue
+
+            methods.append({
+                "name": method["name"],
+                "role": method["role"],
+                "parameters": method["parameters"],
+                "reads": method["reads"],
+                "modified_state": method["modified_state"],
+                "guards": method["guards"],
+                "exceptions": method["exceptions"]
+            })
+
+        results.append({
+            "class": cls["class"],
+            "file": cls["file"],
+            "line": cls["line"],
+            "priority_score": cls["priority_score"],
+            "state_variables": cls["state_variables"],
+            "initialized_state": cls["initialized_state"],
+            "state_changing_methods": (
+                cls["state_changing_methods"]
+            ),
+            "observer_methods": cls["observer_methods"],
+            "total_dependencies": (
+                cls["total_dependencies"]
+            ),
+            "methods": methods
+        })
+
+    return results
+
+
+def main() -> int:
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Discover stateful classes for model-based testing."
+        )
+    )
+
+    parser.add_argument(
+        "--from-source",
+        metavar="PACKAGE",
+        help="Python package or source file to analyze."
+    )
+
+    parser.add_argument(
+        "--all-classes",
+        action="store_true",
+        help="Include classes not identified as stateful."
+    )
+
+    parser.add_argument(
+        "--validate-model",
+        metavar="FILE",
+        help="Validate a JSON state model."
+    )
+
+    parser.add_argument(
+        "--generate-sequences",
+        metavar="FILE",
+        help="Generate test sequences from a JSON state model."
+    )
+
+    parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=10,
+        help="Maximum number of operations in a sequence."
+    )
+
+    parser.add_argument(
+        "--optimize",
+        action="store_true",
+        help="Select sequences using greedy transition coverage."
+    )
+
+    parser.add_argument(
+        "--max-sequences",
+        type=int,
+        default=10,
+        help="Maximum selected sequences in optimization mode."
+    )
+
+    parser.add_argument(
+        "--argument-source",
+        metavar="PACKAGE",
+        help="Generate operation arguments using EP/BVA."
+    )
+
+    parser.add_argument(
+        "--argument-top",
+        type=int,
+        default=50,
+        help="Maximum EP/BVA targets to inspect."
+    )
+
+    parser.add_argument(
+        "--argument-limit",
+        type=int,
+        default=10,
+        help="Maximum candidate arguments per parameter."
+    )
+
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help="Return compact stateful class information."
+    )
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum classes returned in summary mode."
+    )
+
+    args = parser.parse_args()
+
+    if args.top < 1:
+        parser.error("--top must be positive")
+
+    if args.summary and not args.from_source:
+        parser.error("--summary requires --from-source")
+
+    if args.argument_source and not args.generate_sequences:
+        parser.error(
+            "--argument-source requires --generate-sequences"
+        )
+
+    if args.argument_top < 1:
+        parser.error(
+            "--argument-top must be positive"
+        )
+
+    if args.argument_limit < 1:
+        parser.error(
+            "--argument-limit must be positive"
+        )
+
+
+    if args.max_sequences < 1:
+        parser.error(
+            "--max-sequences must be positive"
+        )
+
+    if args.optimize and not args.generate_sequences:
+        parser.error(
+            "--optimize requires --generate-sequences"
+        )
+
+    selected_modes = sum([
+        bool(args.from_source),
+        bool(args.validate_model),
+        bool(args.generate_sequences)
+    ])
+
+    if selected_modes != 1:
+        parser.error(
+            "Select exactly one of --from-source, "
+            "--validate-model or --generate-sequences"
+        )
+
+    if args.max_depth < 1:
+        parser.error(
+            "--max-depth must be a positive integer"
+        )
+
+    if args.generate_sequences:
+
+        try:
+
+            model = json.loads(
+                Path(args.generate_sequences).read_text()
+            )
+
+            output = generate_transition_sequences(
+                model,
+                max_depth=args.max_depth,
+                max_sequences=args.max_sequences,
+                optimize=args.optimize
+            )
+
+            if args.argument_source:
+
+                ep_analysis = load_ep_bva_analysis(
+                    args.argument_source,
+                    top=args.argument_top,
+                    max_candidates=args.argument_limit
+                )
+
+                argument_map = build_operation_argument_map(
+                    model,
+                    ep_analysis
+                )
+
+                output = enrich_sequences_with_arguments(
+                    output,
+                    argument_map
+                )
+
+            print(json.dumps(output, indent=2))
+
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            
+            parser.error(str(error))
+
+        return 0
+
+
+    if args.validate_model and args.from_source:
+        parser.error(
+            "Use --from-source or --validate-model, not both"
+        )
+
+    if args.validate_model:
+
+        try:
+
+            model = json.loads(
+                Path(args.validate_model).read_text()
+            )
+
+            errors = validate_model(model)
+
+            output = {
+                "technique": "state_model_validation",
+                "valid": not errors,
+                "errors": errors
+            }
+
+            if not errors:
+
+                output["class"] = model["class"]
+
+                output["reachability"] = (
+                    analyze_reachability(model)
+                )
+
+            print(json.dumps(output, indent=2))
+
+            return 1 if errors else 0
+
+        except (ValueError, OSError) as error:
+
+            parser.error(str(error))
+
+    if not args.from_source:
+        parser.error(
+            "Provide --from-source or --validate-model"
+        )
+
+    try:
+
+        analysis = load_static_analysis(
+            args.from_source
+        )
+
+        classes = discover_stateful_classes(
+            analysis
+        )
+
+        stateful = [
+            cls for cls in classes
+            if cls["is_stateful"]
+        ]
+        
+        selected = (
+            classes if args.all_classes
+            else stateful
+        )
+
+        if args.summary:
+
+            selected = summarize_stateful_classes(
+                selected,
+                args.top
+            )
+
+        output = {
+            "technique": "stateful_class_discovery",
+            "package": args.from_source,
+            "total_classes": len(classes),
+            "total_stateful_classes": len(stateful),
+            "returned_classes": len(selected),
+            "classes": selected
+        }
+
+        print(json.dumps(
+            output,
+            indent=None if args.summary else 2
+        ))
+
+    except (
+        ValueError,
+        OSError,
+        subprocess.TimeoutExpired
+    ) as error:
+
+        parser.error(str(error))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

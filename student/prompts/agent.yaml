@@ -85,6 +85,95 @@ instance_template: |
   Use the ep_bva tool to request additional candidates
   when the supplied results are insufficient.
 
+
+  {% if model_based_enabled %}
+
+  ## Model-Based and State-Based Testing
+
+  Automatically discovered stateful classes:
+
+  {{state_model}}
+
+  Investigate promising stateful classes using their
+  documentation, public interfaces and existing tests.
+
+  For suitable classes, construct a finite-state model
+  describing documented behavior.
+
+  Use the following JSON structure:
+
+  {
+    "class": "ClassName",
+    "file": "path/to/source.py",
+    "states": ["state_a", "state_b"],
+    "initial_state": "state_a",
+    "operations": ["operation_name"],
+    "transitions": [
+      {
+        "id": "t1",
+        "source": "state_a",
+        "target": "state_b",
+        "operation": "operation_name",
+        "guard": null,
+        "expected_exception": null
+      }
+    ],
+    "observations": {
+      "state_a": ["documented observation"],
+      "state_b": ["documented observation"]
+    },
+    "invariants": ["documented invariant"]
+  }
+
+  Save temporary models outside the target project,
+  for example using a unique file under /tmp.
+
+  Validate the model using:
+
+    state_model --validate-model /tmp/model.json
+
+  Generate optimized transition sequences using:
+
+    state_model --generate-sequences /tmp/model.json
+      --optimize --max-sequences 10 --max-depth 10
+
+  Run the command on one line or use shell continuation.
+
+  {% if ep_bva_enabled %}
+
+  To include EP/BVA argument candidates, use:
+
+    state_model --generate-sequences /tmp/model.json
+      --optimize --argument-source {{package}}
+
+  {% endif %}
+
+  Use the generated sequences to construct executable
+  pytest tests with meaningful assertions.
+
+  Important requirements:
+
+  - Establish the initial state using the public API.
+  - Derive transitions and observations from documented
+    behavior, not merely the potentially buggy source.
+  - Exercise normal and documented exceptional transitions.
+  - Check observable state after relevant operations.
+  - Verify documented invariants throughout sequences.
+  - Resolve every transition guard before generating tests.
+  - Extend or adjust infeasible sequences when necessary.
+  - Select compatible arguments for every operation.
+  - Preserve relationships between arguments across steps.
+  - Do not treat missing argument candidates as proof
+    that an operation requires no arguments.
+  - Use fresh objects to ensure test independence.
+  - Prefer public API observations over private state.
+  - Do not claim planned transition coverage as actual
+    runtime coverage.
+
+  Do not modify the target project's source files.
+
+  {% endif %}
+
   ## Suggested approach
 
   1. Read the README and list the public classes and functions.

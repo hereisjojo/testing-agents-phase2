@@ -25,15 +25,15 @@ from minisweagent.agents.default import DefaultAgent
 # Testing technique configuration
 ENABLE_STATIC_ANALYSIS = True
 ENABLE_EP_BVA = True
-ENABLE_MODEL_BASED = False
+ENABLE_MODEL_BASED = True
 ENABLE_METAMORPHIC = False
 
-# Static analysis configuration
 STATIC_ANALYSIS_TOP_K = 25
 
-# EP/BVA configuration
 EP_BVA_TOP_K = 10
 EP_BVA_MAX_CANDIDATES = 15
+
+STATE_MODEL_TOP_K = 10
 
 
 def run_static_analysis(task, env) -> str:
@@ -111,10 +111,51 @@ def run_ep_bva(task, env) -> str:
         )
 
 
+def run_state_model(task, env) -> str:
+    """Discover promising model-based testing targets."""
+
+    if not ENABLE_MODEL_BASED:
+        return "Model-based testing is disabled."
+
+    package = shlex.quote(str(task.package))
+
+    command = (
+        f"state_model --from-source {package} "
+        f"--summary --top {STATE_MODEL_TOP_K}"
+    )
+
+    try:
+
+        result = env.execute({
+            "command": command
+        })
+
+        if result.get("returncode") != 0:
+            return (
+                "State model discovery failed. "
+                "Continue with other testing techniques."
+            )
+
+        output = json.loads(result["output"])
+
+        return json.dumps(
+            output,
+            separators=(",", ":")
+        )
+
+    except Exception as error:
+
+        return (
+            f"State model discovery unavailable: {error}. "
+            "Continue with other testing techniques."
+        )
+
+
+
 
 def solve(task, model, env) -> None:
 
-    # Phase 1: Load agent prompts
+    # Phase 1: Load prompts
     prompts = yaml.safe_load(
         (Path(task.student_dir) / "prompts" / "agent.yaml")
         .read_text()
@@ -130,7 +171,12 @@ def solve(task, model, env) -> None:
         task, env
     )
 
-    # Phase 4: Initialize the LLM agent
+    # Phase 4: Stateful class discovery
+    state_model_results = run_state_model(
+        task, env
+    )
+
+    # Phase 5: Initialize agent
     agent = DefaultAgent(
         model,
         env,
@@ -141,7 +187,7 @@ def solve(task, model, env) -> None:
         output_path=task.trajectory_path,
     )
 
-    # Phase 5: Generate targeted tests
+    # Phase 6: Generate tests
     agent.run(
         project=task.project,
         package=task.package,
@@ -151,5 +197,8 @@ def solve(task, model, env) -> None:
         tools=task.tools,
         static_analysis=static_analysis_results,
         ep_bva=ep_bva_results,
+        state_model=state_model_results,
+        model_based_enabled=ENABLE_MODEL_BASED,
+        ep_bva_enabled=ENABLE_EP_BVA,
     )
     

@@ -787,22 +787,21 @@ def analyze_parameters(function):
         if nullable or parameter.get("default") == "None":
             add_candidate("None", "nullable")
 
-        
-    if candidates:
+        if candidates:
 
-        ranked_candidates = prioritize_candidates(
-            list(candidates.values())
-        )
+            ranked_candidates = prioritize_candidates(
+                list(candidates.values())
+            )
 
-        results.append({
-            "parameter": name,
-            "annotation": annotation,
-            "candidate_types": types,
-            "numeric_boundaries": numeric,
-            "length_boundaries": lengths,
-            "candidates": ranked_candidates,
-            "total_candidates": len(ranked_candidates)
-        })
+            results.append({
+                "parameter": name,
+                "annotation": annotation,
+                "candidate_types": types,
+                "numeric_boundaries": numeric,
+                "length_boundaries": lengths,
+                "candidates": ranked_candidates,
+                "total_candidates": len(ranked_candidates)
+            })
 
     return results
 

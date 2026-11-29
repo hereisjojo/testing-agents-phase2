@@ -165,6 +165,22 @@ def extract_state_access(function_node: ast.AST) -> dict:
 
     for node in walk_function_body(function_node):
 
+        # Augmented assignment reads and writes state.
+        # Example: self.count += 1
+        if isinstance(node, ast.AugAssign):
+
+            target = node.target
+
+            if (
+                isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            ):
+                attribute = f"self.{target.attr}"
+
+                reads.add(attribute)
+                writes.add(attribute)
+
         # Direct instance attribute access.
         if isinstance(node, ast.Attribute):
 
