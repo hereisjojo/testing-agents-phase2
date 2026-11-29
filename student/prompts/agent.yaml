@@ -25,6 +25,32 @@ instance_template: |
   - Do not import os, sys, inspect, pathlib or similar modules in tests, and do not open files: the
     evaluator rejects any test file that could read the code.
 
+  ## Static analysis results
+
+  The agent has automatically analyzed the project's source
+  code using an AST-based static analysis algorithm.
+
+  {{static_analysis}}
+
+  Use these ranked targets to guide your exploration.
+
+  - Investigate high-priority functions and methods.
+  - Examine conditional branches and numeric thresholds.
+  - Investigate documented exception behavior.
+  - Look for interactions between methods sharing state.
+  - Compare these targets against the existing tests.
+  - Use the static analysis tool for more detailed analysis
+    of individual source files when necessary.
+
+  Priority scores are heuristics, not evidence of bugs.
+  Numeric thresholds found in source code are potential
+  testing targets, not necessarily correct specifications.
+  Determine expected behavior from documentation and
+  documented public contracts.
+
+  Do not ignore lower-ranked functions when they are
+  necessary for testing other behavior.
+
   ## Suggested approach
 
   1. Read the README and list the public classes and functions.
