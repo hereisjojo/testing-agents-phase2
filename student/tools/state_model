@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+
+"""Mine observed state traces and generate new sequence candidates, without executing source."""
+
+import argparse
+import ast
+import copy
+import json
+import re
+
+from pathlib import Path
+
+
+MAX_FILE = 1_000_000
+MAX_PREFIX = 12
+
+
+# ============================================================
+# General utilities
+# ============================================================
+
+def compact(obj):
+
+    return json.dumps(
+        obj,
+        ensure_ascii=True,
+        separators=(',', ':')
+    )
+
+
+def safe(path, root):
+
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and path.resolve().is_relative_to(root)
+        and path.stat().st_size <= MAX_FILE
+    )
+
+
+# ============================================================
+# Import and name resolution
+# ============================================================
+
+def name(node, imports):
+
+    if isinstance(node, ast.Name):
+
+        return imports.get(
+            node.id,
+            node.id
+        )
+
+    if isinstance(node, ast.Attribute):
+
+        return (
+            name(node.value, imports)
+            + '.'
+            + node.attr
+        )
+
+    return ''
+
+
+def imports_of(tree):
+
+    aliases = {}
+
+    for stmt in tree.body:
+
+        if isinstance(stmt, ast.Import):
+
+            for a in stmt.names:
+
+                aliases[
+                    a.asname or a.name.split('.')[0]
+                ] = (
+                    a.name
+                    if a.asname
+                    else a.name.split('.')[0]
+                )
+
+        elif (
+            isinstance(stmt, ast.ImportFrom)
+            and stmt.module
+            and not stmt.level
+        ):
+
+            for a in stmt.names:
+
+                if a.name != '*':
+
+                    aliases[
+                        a.asname or a.name
+                    ] = stmt.module + '.' + a.name
+
+    return aliases
+
+
+# ============================================================
+# Existing test discovery
+# ============================================================
+
+def test_functions(tree):
+
+    for node in tree.body:
+
+        if (
+            isinstance(node, ast.FunctionDef)
+            and node.name.startswith('test')
+        ):
+
+            yield node, node.name
+
+        elif isinstance(node, ast.ClassDef):
+
+            for method in node.body:
+
+                if (
+                    isinstance(method, ast.FunctionDef)
+                    and method.name.startswith('test')
+                ):
+
+                    yield (
+                        method,
+                        node.name + '.' + method.name
+                    )
+
+
+# ============================================================
+# Package class discovery
+# ============================================================
+
+def classes_of(root, package):
+
+    path = root.joinpath(
+        *package.split('.')
+    )
+
+    if not path.exists():
+
+        path = path.with_suffix('.py')
+
+    if (
+        not path.exists()
+        or not path.resolve().is_relative_to(root)
+    ):
+
+        raise ValueError(
+            'Package not found in workspace'
+        )
+
+    files = (
+        [path]
+        if path.is_file()
+        else sorted(path.rglob('*.py'))
+    )
+
+    names = set()
+
+    for f in files:
+
+        try:
+
+            if safe(f, root):
+
+                tree = ast.parse(
+                    f.read_text(
+                        encoding='utf-8',
+                        errors='replace'
+                    )
+                )
+
+                names.update(
+                    n.name
+                    for n in tree.body
+                    if isinstance(n, ast.ClassDef)
+                )
+
+        except (OSError, SyntaxError, ValueError):
+
+            continue
+
+    return names
+
+
+# ============================================================
+# Assignment and dependency analysis
+# ============================================================
+
+def simple_assignment(stmt):
+
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+    ):
+
+        if isinstance(stmt.targets[0], ast.Name):
+
+            return (
+                stmt.targets[0].id,
+                stmt.value
+            )
+
+    return None, None
+
+
+def roots_of(node):
+
+    return {
+        n.id
+        for n in ast.walk(node)
+        if (
+            isinstance(n, ast.Name)
+            and isinstance(n.ctx, ast.Load)
+        )
+    }
+
+
+# ============================================================
+# Operation extraction
+# ============================================================
+
+def direct_operation(stmt, receiver):
+
+    # Treat these as observed operations,
+    # not proven state mutations.
+
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+    ):
+
+        f = stmt.value.func
+
+        if (
+            isinstance(f, ast.Attribute)
+            and isinstance(f.value, ast.Name)
+            and f.value.id == receiver
+        ):
+
+            return stmt.value
+
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+    ):
+
+        t = stmt.targets[0]
+
+        if (
+            isinstance(t, (ast.Subscript, ast.Attribute))
+            and isinstance(t.value, ast.Name)
+            and t.value.id == receiver
+        ):
+
+            return t
+
+    if (
+        isinstance(stmt, ast.Delete)
+        and len(stmt.targets) == 1
+    ):
+
+        t = stmt.targets[0]
+
+        if (
+            isinstance(t, (ast.Subscript, ast.Attribute))
+            and isinstance(t.value, ast.Name)
+            and t.value.id == receiver
+        ):
+
+            return t
+
+    return None
+
+
+# ============================================================
+# Assertion identification
+# ============================================================
+
+def is_assertion(stmt):
+
+    if isinstance(stmt, ast.Assert):
+
+        return True
+
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr.startswith('assert')
+    )
+
+
+# ============================================================
+# State sequence variation
+# ============================================================
+
+def variations(stmt, operation):
+
+    # Repeat an observed operation.
+    yield (
+        'repeat_operation',
+        ast.unparse(stmt)
+    )
+
+    # Alternatively, vary one direct integer argument.
+    if not isinstance(operation, ast.Call):
+
+        return
+
+    for i, arg in enumerate(operation.args):
+
+        try:
+
+            value = ast.literal_eval(arg)
+
+        except (ValueError, TypeError, SyntaxError):
+
+            continue
+
+        if type(value) is not int:
+
+            continue
+
+        for delta in (-1, 1):
+
+            changed = copy.deepcopy(stmt)
+
+            changed.value.args[i] = ast.Constant(
+                value=value + delta
+            )
+
+            yield (
+                'adjacent_integer_argument',
+                ast.unparse(changed)
+            )
+
+        break
+
+
+# ============================================================
+# State trace mining
+# ============================================================
+
+def mine(package, root):
+
+    classes = classes_of(
+        root,
+        package
+    )
+
+    report = dict(
+        package=package,
+        test_files=0,
+        test_functions=0,
+        observed_traces=0,
+        total_scenarios=0,
+        errors=[],
+        scenarios=[]
+    )
+
+    testdir = root / 'tests'
+
+    if (
+        not testdir.is_dir()
+        or testdir.is_symlink()
+    ):
+
+        return report
+
+    seen = set()
+
+    for path in sorted(testdir.rglob('*.py')):
+
+        if not (
+            path.name.startswith('test')
+            or path.name.endswith('_test.py')
+        ):
+
+            continue
+
+        try:
+
+            if not safe(path, root):
+
+                continue
+
+            tree = ast.parse(
+                path.read_text(
+                    encoding='utf-8',
+                    errors='replace'
+                )
+            )
+
+            report['test_files'] += 1
+
+            aliases = imports_of(tree)
+
+            import_lines = [
+                ast.unparse(s)
+                for s in tree.body
+                if isinstance(
+                    s,
+                    (ast.Import, ast.ImportFrom)
+                )
+            ]
+
+            helpers = {
+                s.name: s.lineno
+                for s in tree.body
+                if isinstance(
+                    s,
+                    (ast.ClassDef, ast.FunctionDef)
+                )
+            }
+
+            for fn, test_name in test_functions(tree):
+
+                report['test_functions'] += 1
+
+                prefix = []
+
+                receivers = {}
+
+                prior_assertions = []
+
+                traced = set()
+
+                for stmt in fn.body:
+
+                    if len(prefix) >= MAX_PREFIX:
+
+                        break
+
+                    if is_assertion(stmt):
+
+                        prior_assertions.append(
+                            ast.unparse(stmt)
+                        )
+
+                        # Do not silently remove assertions
+                        # or their possible side effects.
+                        break
+
+                    if not isinstance(
+                        stmt,
+                        (
+                            ast.Assign,
+                            ast.Expr,
+                            ast.Delete,
+                            ast.AnnAssign,
+                            ast.AugAssign
+                        )
+                    ):
+
+                        break
+
+                    if any(
+                        isinstance(
+                            n,
+                            (
+                                ast.Await,
+                                ast.Yield,
+                                ast.YieldFrom,
+                                ast.NamedExpr
+                            )
+                        )
+                        for n in ast.walk(stmt)
+                    ):
+
+                        break
+
+                    var, value = simple_assignment(stmt)
+
+                    # Identify demonstrated constructors.
+                    if var:
+
+                        receivers.pop(var, None)
+
+                        if isinstance(value, ast.Call):
+
+                            target = name(
+                                value.func,
+                                aliases
+                            )
+
+                            if (
+                                target.startswith(package + '.')
+                                and target.rsplit('.', 1)[-1]
+                                in classes
+                            ):
+
+                                receivers[var] = (
+                                    target,
+                                    ast.unparse(stmt)
+                                )
+
+                    # Identify operations on constructed objects.
+                    for receiver, (
+                        target,
+                        constructor
+                    ) in list(receivers.items()):
+
+                        operation = direct_operation(
+                            stmt,
+                            receiver
+                        )
+
+                        if operation is None:
+
+                            continue
+
+                        traced.add(receiver)
+
+                        original = ast.unparse(stmt)
+
+                        # Generate new operation sequences.
+                        for kind, extra in variations(
+                            stmt,
+                            operation
+                        ):
+
+                            sequence = (
+                                prefix
+                                + [original, extra]
+                            )
+
+                            key = (
+                                target,
+                                tuple(sequence)
+                            )
+
+                            if key in seen:
+
+                                continue
+
+                            seen.add(key)
+
+                            # Identify required dependencies.
+                            used = set().union(
+                                *(
+                                    roots_of(ast.parse(s))
+                                    for s in sequence
+                                )
+                            )
+
+                            required_helpers = {
+                                h: helpers[h]
+
+                                for h in sorted(
+                                    used & helpers.keys()
+                                )
+                            }
+
+                            relevant_imports = [
+                                line
+
+                                for line in import_lines
+
+                                if any(
+                                    a in used
+
+                                    for a in imports_of(
+                                        ast.parse(line)
+                                    )
+                                )
+                            ]
+
+                            report['scenarios'].append({
+
+                                'target': target,
+
+                                'source': (
+                                    path.relative_to(root)
+                                    .as_posix()
+                                ),
+
+                                'test': test_name,
+
+                                'line': stmt.lineno,
+
+                                'constructor': constructor,
+
+                                'variation': kind,
+
+                                'imports': relevant_imports,
+
+                                'helper_lines': required_helpers,
+
+                                'fixture_parameters': [
+                                    a.arg
+
+                                    for a in (
+                                        fn.args.posonlyargs
+                                        + fn.args.args
+                                        + fn.args.kwonlyargs
+                                    )
+                                ],
+
+                                'sequence': sequence,
+
+                                'oracle_status':
+                                    'independent_evidence_required',
+
+                                'note': (
+                                    'Candidate only: verify '
+                                    'dependencies, transition '
+                                    'validity and expected '
+                                    'outcome. No assertion inferred.'
+                                )
+                            })
+
+                    prefix.append(
+                        ast.unparse(stmt)
+                    )
+
+                report['observed_traces'] += len(
+                    traced
+                )
+
+        except (
+            OSError,
+            SyntaxError,
+            ValueError,
+            RecursionError
+        ) as exc:
+
+            report['errors'].append({
+
+                'file': str(
+                    path.relative_to(root)
+                ),
+
+                'error': str(exc)[:160]
+            })
+
+    report['total_scenarios'] = len(
+        report['scenarios']
+    )
+
+    return report
+
+
+# ============================================================
+# Diverse scenario selection and output management
+# ============================================================
+
+def summarize(
+    report,
+    top,
+    max_chars,
+    target=None
+):
+
+    output = {
+        k: v
+
+        for k, v in report.items()
+
+        if k not in (
+            'scenarios',
+            'errors'
+        )
+    }
+
+    output['error_count'] = len(
+        report['errors']
+    )
+
+    output['scenarios'] = []
+
+    groups = {}
+
+    # Group scenarios by target class.
+    for s in report['scenarios']:
+
+        if target and not (
+            s['target'] == target
+
+            or s['target'].endswith(
+                '.' + target
+            )
+        ):
+
+            continue
+
+        groups.setdefault(
+            s['target'],
+            []
+        ).append(s)
+
+    # Prioritize shorter and simpler sequences.
+    for group in groups.values():
+
+        group.sort(
+            key=lambda s: (
+                len(s['sequence']),
+
+                s['variation']
+                != 'adjacent_integer_argument',
+
+                s['source'],
+
+                s['line']
+            )
+        )
+
+    # Round-robin selection across target classes.
+    depth = 0
+
+    while len(output['scenarios']) < top:
+
+        found = False
+
+        for key in sorted(groups):
+
+            group = groups[key]
+
+            if depth >= len(group):
+
+                continue
+
+            found = True
+
+            candidate = (
+                output['scenarios']
+                + [group[depth]]
+            )
+
+            trial = dict(
+                output,
+
+                scenarios=candidate,
+
+                returned_scenarios=len(candidate)
+            )
+
+            if len(compact(trial)) <= max_chars:
+
+                output['scenarios'] = candidate
+
+            if len(output['scenarios']) >= top:
+
+                break
+
+        if not found:
+
+            break
+
+        depth += 1
+
+    output['returned_scenarios'] = len(
+        output['scenarios']
+    )
+
+    return output
+
+
+# ============================================================
+# Command-line interface
+# ============================================================
+
+def main():
+
+    p = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    p.add_argument(
+        'package'
+    )
+
+    p.add_argument(
+        '--top',
+        type=int,
+        default=6
+    )
+
+    p.add_argument(
+        '--max-chars',
+        type=int,
+        default=4000
+    )
+
+    p.add_argument(
+        '--target'
+    )
+
+    a = p.parse_args()
+
+    if (
+        not re.fullmatch(
+            r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',
+            a.package
+        )
+
+        or a.top < 1
+
+        or a.max_chars < 500
+    ):
+
+        p.error(
+            'Invalid package or output limits'
+        )
+
+    print(
+        compact(
+            summarize(
+                mine(
+                    a.package,
+                    Path.cwd().resolve()
+                ),
+
+                a.top,
+
+                a.max_chars,
+
+                a.target
+            )
+        )
+    )
+
+
+if __name__ == '__main__':
+
+    main()

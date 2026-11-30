@@ -34,6 +34,13 @@ ENABLE_EP_BVA = True
 EP_BVA_TOP = 8
 EP_BVA_MAX_CHARS = 4000
 
+ENABLE_STATE_MODEL = True
+STATE_MODEL_TOP = 6
+STATE_MODEL_MAX_CHARS = 4000
+
+ENABLE_CONTEXT_MANAGEMENT = True
+
+
 # Load monitoring module
 monitor_path = Path(__file__).with_name("monitor.py")
 
@@ -180,17 +187,92 @@ def run_ep_bva(task, env, monitor):
             "error": str(error)[:300]
         }
     
+# Model/state-based testing
+def run_state_model(task, env, monitor):
+
+    if not ENABLE_STATE_MODEL:
+
+        return {
+            "status": "disabled"
+        }
+
+    monitor.emit(
+        "STATE_MODEL",
+        message="Generating state-based testing scenarios..."
+    )
+
+    command = (
+        f"state_model {shlex.quote(task.package)} "
+        f"--top {STATE_MODEL_TOP} "
+        f"--max-chars {STATE_MODEL_MAX_CHARS}"
+    )
+
+    try:
+
+        result = env.execute({
+            "command": command
+        })
+
+        if result.get("returncode") != 0:
+
+            raise RuntimeError(
+                result.get("output", "")
+            )
+
+        report = json.loads(
+            result["output"]
+        )
+
+        monitor.emit(
+            "STATE_MODEL",
+            message=(
+                f"Test files={report['test_files']} | "
+                f"Existing tests={report['test_functions']} | "
+                f"Traces={report['observed_traces']} | "
+                f"Scenarios={report['total_scenarios']} | "
+                f"Returned={report['returned_scenarios']}"
+            )
+        )
+
+        return {
+            "status": "success",
+            **report
+        }
+
+    except Exception as error:
+
+        monitor.emit(
+            "STATE_MODEL",
+            message=(
+                f"Analysis failed: {str(error)[:300]}"
+            )
+        )
+
+        return {
+            "status": "failed",
+            "error": str(error)[:300]
+        }
+
 
 def solve(task, model, env) -> None:
     monitor = LiveMonitor(task, model)
 
     # Compact context before every official model request.
-    managed_model = ContextManagedModel(model)
+    managed_model = ContextManagedModel(model, enabled=ENABLE_CONTEXT_MANAGEMENT)
 
     monitored_model = MonitoredModel(managed_model, monitor)
     monitored_env = MonitoredEnvironment(env, monitor)
 
     monitor.start()
+
+    monitor.emit(
+    "CONTEXT",
+    message=(
+        "Enabled"
+        if ENABLE_CONTEXT_MANAGEMENT
+        else "Disabled"
+    )
+)
 
     status = "Unknown"
 
@@ -210,6 +292,13 @@ def solve(task, model, env) -> None:
 
         # Generate algorithmic testing inputs
         ep_bva_report = run_ep_bva(
+            task,
+            monitored_env,
+            monitor
+        )
+
+        # State based model
+        state_model_report = run_state_model(
             task,
             monitored_env,
             monitor
@@ -246,6 +335,13 @@ def solve(task, model, env) -> None:
             enable_ep_bva=ENABLE_EP_BVA,
             ep_bva_report=json.dumps(
                 ep_bva_report,
+                separators=(",", ":")
+            ),
+
+            # State based model
+            enable_state_model=ENABLE_STATE_MODEL,
+            state_model_report=json.dumps(
+                state_model_report,
                 separators=(",", ":")
             ),
         )

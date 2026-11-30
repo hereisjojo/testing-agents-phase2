@@ -218,6 +218,43 @@ instance_template: |
 
   {% endif %}
 
+  {% if enable_state_model %}
+
+  ## Model-based testing scenarios
+
+  {{state_model_report}}
+
+  The state_model tool extracts demonstrated constructors,
+  dependencies and ordered operations from existing tests.
+
+  Use these scenarios to reduce manual test construction.
+
+  - Reuse demonstrated constructor arguments.
+  - Preserve the order of initialization and operations.
+  - Resolve required imports, helpers and fixtures.
+  - Verify that the proposed new transition is supported.
+  - Establish the intended object state before testing it.
+  - Execute all necessary state-changing operations.
+  - Do not confuse comments describing state with actual
+    operations that establish state.
+  - Do not assume repeated operations are always valid.
+  - Do not reuse existing assertions after changing inputs
+    unless the expected result remains independently supported.
+
+  Combine these sequences with relevant specification
+  evidence and EP/BVA inputs.
+
+  Prefer scenarios with clear setup and reliable expectations.
+
+  If a scenario has unresolved dependencies or unsupported
+  expected behaviour, investigate another opportunity.
+
+  For additional scenarios involving a particular class:
+
+    state_model {{package}} --target CLASS_NAME
+
+  {% endif %}
+
   ## Test oracle policy
 
   Every generated test must have a defensible expected result.
