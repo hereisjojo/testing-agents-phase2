@@ -25,6 +25,64 @@ instance_template: |
   - Do not import os, sys, inspect, pathlib or similar modules in tests, and do not open files: the
     evaluator rejects any test file that could read the code.
 
+  {% if enable_spec_extract %}
+
+  ## Extracted specifications
+
+  {{specification}}
+
+  The spec_extract tool automatically extracts public APIs,
+  source defaults, docstrings and documented signatures.
+
+  Use the extracted specifications to guide your testing
+  and reduce unnecessary source-code exploration.
+  
+  - Prioritize documented specification discrepancies.
+  - Treat discrepancies as potential bugs, not confirmed bugs.
+  - Verify the documentation before establishing expected values.
+  - For default-value discrepancies, test observable behaviour
+    when the argument is omitted.
+  - Start writing tests once a reliable testing opportunity
+    has been identified.
+  - Avoid repeatedly reading large or overlapping source sections.
+
+  To inspect a specific API, run:
+
+    spec_extract {{package}} --target API_NAME
+
+  If extraction fails, continue with the original suggested approach.
+
+  When documentation is missing or insufficient,
+  spec_extract also extracts evidence from existing tests.
+
+  Use existing test evidence to understand valid API usage,
+  object initialization, argument values and expected behaviour.
+
+  Evidence classifications:
+
+  - documented_claim: behaviour described by documentation
+    or docstrings. Verify that the claim applies.
+  - existing_test_evidence: behaviour demonstrated by an
+    existing test for a specific scenario.
+  - independent_oracle_required: implementation information
+    without an independently established expected result.
+
+  Existing assertions apply to their original scenarios.
+  Do not assume they remain valid after changing inputs.
+
+  A test may involve several APIs. Do not attribute all its
+  assertions to every operation involved.
+
+  Do not treat implementation constants, branches or return
+  values as independently correct expectations.
+
+  Avoid generating many tests from one unsupported assumption.
+
+  If a reliable expected result cannot be established,
+  investigate another testing opportunity.
+
+  {% endif %}
+
   ## Suggested approach
 
   1. Read the README and list the public classes and functions.

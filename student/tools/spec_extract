@@ -1,0 +1,1634 @@
+#!/usr/bin/env python3
+
+"""Extract documented API contracts without importing the target package."""
+
+import argparse
+import ast
+import json
+import math
+import re
+
+from pathlib import Path
+
+
+MAX_FILE_SIZE = 1_000_000
+
+PUBLIC_PROTOCOLS = {
+    "__init__",
+    "__call__",
+    "__getitem__",
+    "__setitem__",
+    "__delitem__",
+    "__contains__",
+    "__len__",
+    "__iter__",
+}
+
+
+DIRECTIVE = re.compile(
+    r"^\s*\.\.\s+(?:py:)?"
+    r"(?:function|method|class|classmethod|"
+    r"staticmethod|decorator)::\s*(.+?)\s*$"
+)
+
+
+HEADING = re.compile(
+    r"^\s*#{1,6}\s+`([\w.]+\(.*\))`\s*$"
+)
+
+
+NUMBER = (
+    r"[-+]?(?:\d+(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][-+]?\d+)?"
+)
+
+
+# ============================================================
+# Safe file discovery
+# ============================================================
+
+def safe_file(path, root):
+
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and path.resolve().is_relative_to(root)
+        and path.stat().st_size <= MAX_FILE_SIZE
+    )
+
+
+# ============================================================
+# Literal default extraction
+# ============================================================
+
+def literal(node):
+
+    try:
+        value = ast.literal_eval(node)
+
+        if type(value) in (
+            int,
+            float,
+            str,
+            bool,
+            type(None)
+        ):
+
+            if (
+                type(value) is float
+                and not math.isfinite(value)
+            ):
+                return False, None
+
+            return True, value
+
+    except (
+        ValueError,
+        TypeError,
+        SyntaxError,
+        RecursionError
+    ):
+        pass
+
+    return False, None
+
+
+# ============================================================
+# Parameter extraction
+# ============================================================
+
+def parameters(args):
+
+    positional = (
+        args.posonlyargs
+        + args.args
+    )
+
+    defaults = (
+        [None] * (
+            len(positional)
+            - len(args.defaults)
+        )
+        + args.defaults
+    )
+
+    pairs = (
+        list(zip(positional, defaults))
+        + list(
+            zip(
+                args.kwonlyargs,
+                args.kw_defaults
+            )
+        )
+    )
+
+    result = {}
+
+    for arg, default in pairs:
+
+        if arg.arg in ("self", "cls"):
+            continue
+
+        known, value = literal(default)
+
+        result[arg.arg] = {
+
+            "required": default is None,
+
+            "expression": (
+                ast.unparse(default)
+                if default is not None
+                else None
+            ),
+
+            "literal_known": known,
+
+            "value": value
+        }
+
+    return result
+
+
+# ============================================================
+# Public API discovery
+# ============================================================
+
+def source_apis(path, root):
+
+    tree = ast.parse(
+        path.read_text(
+            encoding="utf-8",
+            errors="replace"
+        )
+    )
+
+    relative = path.relative_to(root)
+
+    parts = list(
+        relative.with_suffix("").parts
+    )
+
+    if parts[-1] == "__init__":
+        parts.pop()
+
+    module = ".".join(parts)
+
+    result = []
+
+    def add(node, name, kind, args):
+
+        result.append({
+
+            "name": name,
+
+            "target": f"{module}.{name}",
+
+            "kind": kind,
+
+            "file": relative.as_posix(),
+
+            "line": node.lineno,
+
+            "parameters": (
+                parameters(args)
+                if args is not None
+                else {}
+            ),
+
+            "docstring": (
+                ast.get_docstring(node)
+                or ""
+            ),
+
+            "documentation": [],
+
+            "discrepancies": []
+        })
+
+    for node in tree.body:
+
+        if isinstance(
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef
+            )
+        ):
+
+            if not node.name.startswith("_"):
+
+                add(
+                    node,
+                    node.name,
+                    "function",
+                    node.args
+                )
+
+        elif isinstance(node, ast.ClassDef):
+
+            if node.name.startswith("_"):
+                continue
+
+            constructor = next(
+                (
+                    method
+
+                    for method in node.body
+
+                    if (
+                        isinstance(
+                            method,
+                            ast.FunctionDef
+                        )
+                        and method.name == "__init__"
+                    )
+                ),
+                None
+            )
+
+            add(
+                node,
+                node.name,
+                "class",
+
+                constructor.args
+                if constructor
+                else None
+            )
+
+            for method in node.body:
+
+                if (
+                    isinstance(
+                        method,
+                        (
+                            ast.FunctionDef,
+                            ast.AsyncFunctionDef
+                        )
+                    )
+
+                    and (
+                        not method.name.startswith("_")
+
+                        or method.name in PUBLIC_PROTOCOLS
+                    )
+                ):
+
+                    add(
+                        method,
+
+                        f"{node.name}.{method.name}",
+
+                        "method",
+
+                        method.args
+                    )
+
+    return result
+
+
+# ============================================================
+# Documentation signature extraction
+# ============================================================
+
+def declarations(path, root):
+
+    lines = path.read_text(
+        encoding="utf-8",
+        errors="replace"
+    ).splitlines()
+
+    result = []
+
+    for i, line in enumerate(lines):
+
+        match = (
+            DIRECTIVE.match(line)
+            or HEADING.match(line)
+        )
+
+        if not match:
+            continue
+
+        signature = match.group(1).strip()
+
+        parsed = re.fullmatch(
+            r"([\w.]+)\s*\((.*)\)",
+            signature
+        )
+
+        if not parsed:
+            continue
+
+        name, args = parsed.groups()
+
+        try:
+
+            node = ast.parse(
+                f"def f({args}):\n    pass"
+            ).body[0]
+
+        except SyntaxError:
+            continue
+
+        body = []
+
+        for following in lines[i + 1:i + 21]:
+
+            if (
+                DIRECTIVE.match(following)
+                or HEADING.match(following)
+            ):
+                break
+
+            body.append(following)
+
+        result.append({
+
+            "name": name,
+
+            "signature": signature,
+
+            "file": path.relative_to(
+                root
+            ).as_posix(),
+
+            "line": i + 1,
+
+            "parameters": parameters(
+                node.args
+            ),
+
+            "text": "\n".join(body).strip()
+        })
+
+    return result
+
+
+# ============================================================
+# Documentation-to-API matching
+# ============================================================
+
+def match_api(name, apis):
+
+    exact = [
+        api
+
+        for api in apis
+
+        if api["target"] == name
+    ]
+
+    if len(exact) == 1:
+        return exact[0]
+
+    matches = [
+        api
+
+        for api in apis
+
+        if (
+            api["name"] == name
+
+            or api["target"].endswith(
+                "." + name
+            )
+        )
+    ]
+
+    # Do not guess when multiple APIs match.
+
+    if len(matches) == 1:
+        return matches[0]
+
+    return None
+
+
+# ============================================================
+# Specification discrepancy detection
+# ============================================================
+
+def add_claim(
+    api,
+    name,
+    expected,
+    evidence
+):
+
+    actual = api["parameters"].get(
+        name,
+        {}
+    )
+
+    if not actual.get("literal_known"):
+        return
+
+    value = actual["value"]
+
+    if (
+        type(value) is type(expected)
+        and value == expected
+    ):
+        return
+
+    finding = {
+
+        "parameter": name,
+
+        "source_default": value,
+
+        "documented_default": expected,
+
+        "evidence": evidence
+    }
+
+    if finding not in api["discrepancies"]:
+
+        api["discrepancies"].append(
+            finding
+        )
+
+
+# ============================================================
+# Existing test specification extraction
+# ============================================================
+
+UNITTEST_ASSERTIONS = {
+    "assertEqual",
+    "assertNotEqual",
+    "assertTrue",
+    "assertFalse",
+    "assertIs",
+    "assertIsNot",
+    "assertIsNone",
+    "assertIsNotNone",
+    "assertIn",
+    "assertNotIn",
+    "assertGreater",
+    "assertGreaterEqual",
+    "assertLess",
+    "assertLessEqual",
+    "assertAlmostEqual",
+    "assertCountEqual",
+    "assertSequenceEqual",
+    "assertRaises",
+    "assertRaisesRegex",
+}
+
+
+def expression(node, limit=300):
+    """Return a bounded representation without executing code."""
+
+    if node is None:
+        return None
+
+    return ast.unparse(node)[:limit]
+
+
+def resolve_name(node, imports, bindings):
+    """Resolve imported names and locally tracked API objects."""
+
+    if isinstance(node, ast.Name):
+        return bindings.get(
+            node.id,
+            imports.get(node.id, node.id)
+        )
+
+    if isinstance(node, ast.Attribute):
+        parent = resolve_name(
+            node.value,
+            imports,
+            bindings
+        )
+
+        if parent:
+            return f"{parent}.{node.attr}"
+
+    return None
+
+
+def collect_imports(tree):
+    """Build a mapping of local aliases to imported names."""
+
+    imports = {}
+
+    for node in tree.body:
+
+        if isinstance(node, ast.Import):
+
+            for alias in node.names:
+
+                local = (
+                    alias.asname
+                    or alias.name.split(".")[0]
+                )
+
+                imports[local] = (
+                    alias.name
+                    if alias.asname
+                    else alias.name.split(".")[0]
+                )
+
+        elif isinstance(node, ast.ImportFrom):
+
+            if not node.module or node.level:
+                continue
+
+            for alias in node.names:
+
+                if alias.name == "*":
+                    continue
+
+                local = alias.asname or alias.name
+
+                imports[local] = (
+                    f"{node.module}.{alias.name}"
+                )
+
+    return imports
+
+
+def discover_test_functions(tree):
+    """Find pytest functions and unittest-style test methods."""
+
+    for node in tree.body:
+
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+
+            if node.name.startswith("test_"):
+                yield node, node.name
+
+        elif isinstance(node, ast.ClassDef):
+
+            for method in node.body:
+
+                if isinstance(
+                    method,
+                    (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and method.name.startswith("test_"):
+
+                    yield (
+                        method,
+                        f"{node.name}.{method.name}"
+                    )
+
+
+def is_assertion(node, imports):
+    """Recognize common pytest and unittest assertions."""
+
+    if isinstance(node, ast.Assert):
+        return True
+
+    if isinstance(node, ast.Expr):
+
+        call = node.value
+
+        if isinstance(call, ast.Call):
+
+            if isinstance(call.func, ast.Attribute):
+
+                if call.func.attr in UNITTEST_ASSERTIONS:
+                    return True
+
+            name = resolve_name(
+                call.func,
+                imports,
+                {}
+            )
+
+            if name == "pytest.raises":
+                return True
+
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+
+        for item in node.items:
+
+            context = item.context_expr
+
+            if not isinstance(context, ast.Call):
+                continue
+
+            name = resolve_name(
+                context.func,
+                imports,
+                {}
+            )
+
+            if name == "pytest.raises":
+                return True
+
+            if isinstance(
+                context.func,
+                ast.Attribute
+            ):
+
+                if context.func.attr in {
+                    "assertRaises",
+                    "assertRaisesRegex"
+                }:
+                    return True
+
+    return False
+
+
+def find_api_calls(statement, imports, bindings, apis):
+    """Associate calls with previously discovered public APIs."""
+
+    calls = []
+
+    for node in ast.walk(statement):
+
+        if not isinstance(node, ast.Call):
+            continue
+
+        name = resolve_name(
+            node.func,
+            imports,
+            bindings
+        )
+
+        if not name:
+            continue
+
+        # Only associate names rooted in a target package.
+        package_roots = {
+            api["target"].split(".")[0]
+            for api in apis
+        }
+
+        if name.split(".")[0] not in package_roots:
+            continue
+
+        api = match_api(name, apis)
+
+        # Handle public re-exports conservatively.
+        if api is None:
+            short_name = name.split(".", 1)[-1]
+            api = match_api(short_name, apis)
+
+        if api is None:
+            continue
+
+        calls.append({
+            "target": api["target"],
+            "kind": api["kind"],
+            "line": node.lineno,
+
+            "call": expression(node),
+
+            "arguments": [
+                expression(arg)
+                for arg in node.args
+            ],
+
+            "keywords": {
+                keyword.arg: expression(keyword.value)
+
+                for keyword in node.keywords
+
+                if keyword.arg is not None
+            }
+        })
+
+    return sorted(
+        calls,
+        key=lambda call: call["line"]
+    )
+
+
+def update_bindings(statement, imports, bindings, apis):
+    """Track simple assignments of constructed API objects."""
+
+    if isinstance(statement, ast.Assign):
+
+        targets = statement.targets
+        value = statement.value
+
+    elif isinstance(statement, ast.AnnAssign):
+
+        targets = [statement.target]
+        value = statement.value
+
+    else:
+        return
+
+    for target in targets:
+
+        if not isinstance(target, ast.Name):
+            continue
+
+        # Invalidate previous bindings when reassigned.
+        bindings.pop(target.id, None)
+
+        if not isinstance(value, ast.Call):
+            continue
+
+        name = resolve_name(
+            value.func,
+            imports,
+            bindings
+        )
+
+        if not name:
+            continue
+
+        api = match_api(name, apis)
+
+        if api is None and "." in name:
+            api = match_api(
+                name.split(".", 1)[-1],
+                apis
+            )
+
+        # Do not assume every function returns an instance
+        # of the function's own type.
+        if api and api["kind"] == "class":
+
+            bindings[target.id] = api["target"]
+
+
+def extract_test_case(
+    function,
+    test_name,
+    file,
+    imports,
+    apis
+):
+    """Extract evidence from a test without running it."""
+
+    bindings = {}
+
+    calls = []
+
+    assertions = []
+
+    setup = []
+
+    for statement in function.body:
+
+        # Preserve API calls and their original inputs.
+        calls.extend(
+            find_api_calls(
+                statement,
+                imports,
+                bindings,
+                apis
+            )
+        )
+
+        if is_assertion(statement, imports):
+
+            if isinstance(
+                statement,
+                (ast.With, ast.AsyncWith)
+            ):
+
+                assertions.append({
+                    "line": statement.lineno,
+                    "assertion": expression(statement),
+                    "kind": "exception"
+                })
+
+            else:
+
+                assertions.append({
+                    "line": statement.lineno,
+                    "assertion": expression(statement),
+                    "kind": "assertion"
+                })
+
+        elif isinstance(
+            statement,
+            (ast.Assign, ast.AnnAssign, ast.Expr)
+        ):
+
+            setup.append(
+                expression(statement)
+            )
+
+        update_bindings(
+            statement,
+            imports,
+            bindings,
+            apis
+        )
+
+    # A test with no recognized API usage or assertions
+    # cannot provide useful matched behavioral evidence.
+    if not calls or not assertions:
+        return None
+
+    return {
+        "source": "existing_test",
+
+        "file": file,
+
+        "test": test_name,
+
+        "line": function.lineno,
+
+        "setup": setup[:6],
+
+        "calls": calls[:10],
+
+        "assertions": assertions[:6],
+
+        "oracle_status": "observed_test_contract"
+    }
+
+
+def extract_existing_tests(root, apis):
+    """Analyze only the project's original tests/ directory."""
+
+    directory = root / "tests"
+
+    if (
+        not directory.is_dir()
+
+        or directory.is_symlink()
+
+        or not directory.resolve().is_relative_to(root)
+    ):
+
+        return {
+            "files": 0,
+            "test_cases": 0,
+            "matched_cases": 0,
+            "errors": [],
+            "evidence": {}
+        }
+
+    evidence = {}
+
+    errors = []
+
+    files = 0
+
+    test_cases = 0
+
+    matched_cases = 0
+
+    for path in sorted(directory.rglob("*.py")):
+
+        # Support both test_example.py and example_test.py.
+        if not (
+            path.name.startswith("test")
+
+            or path.name.endswith("_test.py")
+        ):
+            continue
+
+        try:
+
+            if not safe_file(path, root):
+                continue
+
+            tree = ast.parse(
+                path.read_text(
+                    encoding="utf-8",
+                    errors="replace"
+                )
+            )
+
+            files += 1
+
+            imports = collect_imports(tree)
+
+            relative = path.relative_to(
+                root
+            ).as_posix()
+
+            for function, name in discover_test_functions(tree):
+
+                test_cases += 1
+
+                case = extract_test_case(
+                    function,
+                    name,
+                    relative,
+                    imports,
+                    apis
+                )
+
+                if case is None:
+                    continue
+
+                matched_cases += 1
+
+                targets = {
+                    call["target"]
+                    for call in case["calls"]
+                }
+
+                for target in targets:
+
+                    evidence.setdefault(
+                        target,
+                        []
+                    ).append(case)
+
+        except (
+            OSError,
+            SyntaxError,
+            ValueError
+        ) as error:
+
+            errors.append({
+                "file": str(path.relative_to(root)),
+                "error": str(error)[:200]
+            })
+
+    return {
+        "files": files,
+
+        "test_cases": test_cases,
+
+        "matched_cases": matched_cases,
+
+        "errors": errors,
+
+        "evidence": evidence
+    }
+
+
+# ============================================================
+# Main specification extraction algorithm
+# ============================================================
+
+def mine(package, root=None):
+
+    root = Path(
+        root or Path.cwd()
+    ).resolve()
+
+    if not re.fullmatch(
+        r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*",
+        package
+    ):
+
+        raise ValueError(
+            "Expected a Python package name"
+        )
+
+    path = root.joinpath(
+        *package.split(".")
+    )
+
+    if not path.exists():
+
+        path = path.with_suffix(".py")
+
+    if (
+        not path.exists()
+
+        or not path.resolve().is_relative_to(
+            root
+        )
+    ):
+
+        raise ValueError(
+            "Package not found inside workspace"
+        )
+
+    candidates = (
+        [path]
+
+        if path.is_file()
+
+        else sorted(path.rglob("*.py"))
+    )
+
+    apis = []
+
+    errors = []
+
+    # --------------------------------------------------------
+    # Extract source APIs.
+    # --------------------------------------------------------
+
+    for file in candidates:
+
+        try:
+
+            if safe_file(file, root):
+
+                apis.extend(
+                    source_apis(file, root)
+                )
+
+        except (
+            OSError,
+            SyntaxError,
+            ValueError
+        ) as error:
+
+            errors.append({
+
+                "file": str(
+                    file.relative_to(root)
+                ),
+
+                "error": str(error)[:200]
+            })
+
+    # --------------------------------------------------------
+    # Discover external documentation.
+    # --------------------------------------------------------
+
+    docs = sorted(
+
+        set(root.glob("README*"))
+
+        | set(
+            (root / "docs").rglob("*")
+        )
+    )
+
+    declared = 0
+
+    matched = 0
+
+    for file in docs:
+
+        try:
+
+            if (
+                file.suffix.lower()
+                not in ("", ".md", ".rst", ".txt")
+
+                or not safe_file(file, root)
+            ):
+                continue
+
+            for doc in declarations(file, root):
+
+                declared += 1
+
+                api = match_api(
+                    doc["name"],
+                    apis
+                )
+
+                if api is None:
+                    continue
+
+                matched += 1
+
+                api["documentation"].append(doc)
+
+                for name, param in doc[
+                    "parameters"
+                ].items():
+
+                    if param["literal_known"]:
+
+                        add_claim(
+                            api,
+
+                            name,
+
+                            param["value"],
+
+                            {
+                                "file": doc["file"],
+
+                                "line": doc["line"],
+
+                                "quote": doc["signature"]
+                            }
+                        )
+
+        except (
+            OSError,
+            ValueError
+        ) as error:
+
+            errors.append({
+
+                "file": str(
+                    file.relative_to(root)
+                ),
+
+                "error": str(error)[:200]
+            })
+
+    # --------------------------------------------------------
+    # Extract explicit default claims from docstrings.
+    # --------------------------------------------------------
+
+    for api in apis:
+
+        doc = " ".join(
+            api["docstring"].split()
+        )
+
+        doc = doc.replace(
+            "`", ""
+        ).replace(
+            "*", ""
+        )
+
+        for name in api["parameters"]:
+
+            pattern = (
+                rf"\b{re.escape(name)}\b\s+"
+
+                r"(?:parameter\s+)?"
+
+                r"defaults?\s+to\s+"
+
+                rf"({NUMBER})"
+
+                r"(?![\w]|\.\d)"
+            )
+
+            matches = list(
+                re.finditer(
+                    pattern,
+                    doc,
+                    re.IGNORECASE
+                )
+            )
+
+            values = []
+
+            for match in matches:
+
+                try:
+
+                    value = ast.literal_eval(
+                        match.group(1)
+                    )
+
+                except (
+                    ValueError,
+                    SyntaxError
+                ):
+                    continue
+
+                if (
+                    type(value) in (int, float)
+
+                    and (
+                        type(value) is int
+
+                        or math.isfinite(value)
+                    )
+                ):
+
+                    values.append(
+                        (
+                            value,
+                            match.group(0)
+                        )
+                    )
+
+            # Conflicting default claims are not resolved
+            # automatically.
+
+            if len({
+                value
+
+                for value, _ in values
+
+            }) == 1:
+
+                value, quote = values[0]
+
+                add_claim(
+                    api,
+
+                    name,
+
+                    value,
+
+                    {
+                        "file": api["file"],
+
+                        "line": api["line"],
+
+                        "quote": quote
+                    }
+                )
+
+        # ----------------------------------------------------
+        # Risk-based ranking.
+        # ----------------------------------------------------
+
+        api["score"] = (
+
+            30 * len(
+                api["discrepancies"]
+            )
+
+            + 5 * bool(
+                api["documentation"]
+            )
+
+            + 3 * bool(
+                api["docstring"]
+            )
+
+            + min(
+                4,
+
+                sum(
+                    parameter["literal_known"]
+
+                    for parameter
+                    in api["parameters"].values()
+                )
+            )
+        )
+
+    # --------------------------------------------------------
+    # Existing test specification evidence.
+    # --------------------------------------------------------
+
+    test_report = extract_existing_tests(
+        root,
+        apis
+    )
+
+    for api in apis:
+
+        cases = test_report["evidence"].get(
+            api["target"],
+            []
+        )
+
+        api["test_evidence"] = cases
+
+        api["evidence_sources"] = []
+
+        if api["documentation"]:
+            api["evidence_sources"].append(
+                "documentation"
+            )
+
+        if api["docstring"]:
+            api["evidence_sources"].append(
+                "docstring"
+            )
+
+        if cases:
+            api["evidence_sources"].append(
+                "existing_test"
+            )
+
+        if not api["evidence_sources"]:
+
+            api["evidence_sources"].append(
+                "implementation_only"
+            )
+
+        # Prefer APIs with independently supported behavior.
+        # Keep documented discrepancies highly prioritized.
+
+        if cases:
+            api["score"] += 4
+
+        # A test case can cover multiple operations.
+        # Its assertions must not automatically be attributed
+        # to every API involved in the test.
+
+        api["oracle_status"] = (
+
+            "documented_claim"
+
+            if api["documentation"] or api["docstring"]
+
+            else "existing_test_evidence"
+
+            if cases
+
+            else "independent_oracle_required"
+        )
+
+    apis.sort(
+        key=lambda api: (
+
+            -api["score"],
+
+            api["target"]
+        )
+    )
+
+    return {
+
+        "package": package,
+
+        "total_apis": len(apis),
+
+        "declarations": declared,
+
+        "matched": matched,
+
+        "discrepancies": sum(
+
+            len(api["discrepancies"])
+
+            for api in apis
+        ),
+
+        "existing_test_files": test_report["files"],
+
+        "existing_test_cases": test_report["test_cases"],
+
+        "matched_test_cases": test_report["matched_cases"],
+
+        "apis_with_test_evidence": sum(
+
+            bool(api["test_evidence"])
+
+            for api in apis
+        ),
+
+        "errors": errors + test_report["errors"],
+
+        "apis": apis
+    }
+
+# ============================================================
+# Bounded structured output
+# ============================================================
+
+def compact(data):
+
+    return json.dumps(
+        data,
+
+        ensure_ascii=True,
+
+        separators=(",", ":"),
+
+        allow_nan=False
+    )
+
+def summarize(
+    report,
+    top=10,
+    max_chars=4500
+):
+
+    result = {
+
+        key: value
+
+        for key, value in report.items()
+
+        if key not in (
+            "apis",
+            "errors"
+        )
+    }
+
+    result.update(
+
+        error_count=len(
+            report["errors"]
+        ),
+
+        targets=[]
+    )
+
+    for api in report["apis"]:
+
+        if len(result["targets"]) >= top:
+            break
+
+        # Keep undocumented APIs when existing tests
+        # provide useful behavioral evidence.
+        if not (
+
+            api["docstring"]
+
+            or api["documentation"]
+
+            or api["test_evidence"]
+        ):
+            continue
+
+        item = {
+
+            "target": api["target"],
+
+            "file": api["file"],
+
+            "line": api["line"],
+
+            "source_defaults": {
+
+                name: value["expression"]
+
+                for name, value
+                in api["parameters"].items()
+
+                if not value["required"]
+            },
+
+            "docstring_excerpt":
+                api["docstring"][:200],
+
+            "documentation": [
+
+                {
+                    "file": doc["file"],
+
+                    "line": doc["line"],
+
+                    "signature": doc["signature"]
+                }
+
+                for doc
+                in api["documentation"][:1]
+            ],
+
+            "discrepancies":
+                api["discrepancies"],
+
+            "evidence_sources":
+                api["evidence_sources"],
+
+            "oracle_status":
+                api["oracle_status"],
+
+            "existing_test": [
+
+                {
+
+                    "file": case["file"],
+
+                    "test": case["test"],
+
+                    "line": case["line"],
+
+                    "setup": case["setup"][:2],
+
+                    "calls": [
+
+                        call["call"]
+
+                        for call in case["calls"]
+
+                    ][:3],
+
+                    "assertions": [
+
+                        assertion["assertion"]
+
+                        for assertion in case["assertions"]
+
+                    ][:2]
+                }
+
+                for case in api["test_evidence"][:1]
+            ]
+        }
+
+        candidate = {
+
+            **result,
+
+            "targets": (
+                result["targets"] + [item]
+            )
+        }
+
+        if (
+            len(compact(candidate)) + 50
+            <= max_chars
+        ):
+
+            result = candidate
+
+    # Final fallback: expose source signatures when
+    # neither documentation nor tests provide evidence.
+
+    if not result["targets"]:
+
+        for api in report["apis"]:
+
+            if len(result["targets"]) >= top:
+                break
+
+            item = {
+
+                "target": api["target"],
+
+                "file": api["file"],
+
+                "line": api["line"],
+
+                "parameters": api["parameters"],
+
+                "evidence_sources": [
+                    "implementation_only"
+                ],
+
+                "oracle_status":
+                    "independent_oracle_required"
+            }
+
+            candidate = {
+
+                **result,
+
+                "targets": (
+                    result["targets"] + [item]
+                )
+            }
+
+            if len(compact(candidate)) + 50 <= max_chars:
+
+                result = candidate
+
+    result["returned_targets"] = len(
+        result["targets"]
+    )
+
+    return result
+
+
+# ============================================================
+# Command-line interface
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument("package")
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=10
+    )
+
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=4500
+    )
+
+    parser.add_argument(
+        "--target"
+    )
+
+    args = parser.parse_args()
+
+    if (
+        args.top < 1
+        or args.max_chars < 500
+    ):
+
+        parser.error(
+            "Invalid report limits"
+        )
+
+    report = mine(args.package)
+
+    if args.target:
+
+        api = match_api(
+            args.target,
+            report["apis"]
+        )
+
+        print(
+            compact({
+
+                "match": api,
+
+                "note": (
+                    "Use a qualified name "
+                    "if ambiguous"
+                )
+            })
+        )
+
+    else:
+
+        print(
+            compact(
+                summarize(
+
+                    report,
+
+                    args.top,
+
+                    args.max_chars
+                )
+            )
+        )
+
+
+if __name__ == "__main__":
+
+    main()

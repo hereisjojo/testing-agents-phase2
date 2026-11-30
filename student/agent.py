@@ -12,30 +12,154 @@ Write your new tests into tests_new/ in the workspace. Whatever is there when so
 The starter agent below is plain mini-swe-agent: one loop with one prompt. Replace it with whatever
 design you like (several phases, several conversations, your own loop), as long as every model call
 goes through `model`.
+
+Testing agents with specification extraction and live monitoring.
 """
 
+import importlib.util
+import json
+import shlex
 from pathlib import Path
 
 import yaml
 from minisweagent.agents.default import DefaultAgent
 
 
+# Configuration
+ENABLE_SPEC_EXTRACT = True
+SPEC_TOP = 10
+SPEC_MAX_CHARS = 4500
+
+
+# Load monitoring module
+monitor_path = Path(__file__).with_name("monitor.py")
+
+monitor_spec = importlib.util.spec_from_file_location(
+    "student_monitor",
+    monitor_path
+)
+
+monitor_module = importlib.util.module_from_spec(monitor_spec)
+monitor_spec.loader.exec_module(monitor_module)
+
+LiveMonitor = monitor_module.LiveMonitor
+MonitoredModel = monitor_module.MonitoredModel
+MonitoredEnvironment = monitor_module.MonitoredEnvironment
+
+
+# Deterministic specification extraction
+def run_spec_extract(task, env, monitor):
+
+    if not ENABLE_SPEC_EXTRACT:
+        return {"status": "disabled"}
+
+    monitor.emit(
+        "SPEC",
+        message="Extracting specifications..."
+    )
+
+    command = (
+        f"spec_extract {shlex.quote(task.package)} "
+        f"--top {SPEC_TOP} "
+        f"--max-chars {SPEC_MAX_CHARS}"
+    )
+
+    try:
+        result = env.execute({"command": command})
+
+        if result.get("returncode") != 0:
+            raise RuntimeError(result.get("output", ""))
+
+        report = json.loads(result["output"])
+
+        monitor.emit(
+            "SPEC",
+            message=(
+                f"APIs={report['total_apis']} | "
+                f"Discrepancies={report['discrepancies']} | "
+                f"Existing tests={report['existing_test_cases']} | "
+                f"Matched tests={report['matched_test_cases']} | "
+                f"APIs with evidence={report['apis_with_test_evidence']} | "
+                f"Targets={report['returned_targets']}"
+            )
+        )
+
+        return {"status": "success", **report}
+
+    except Exception as error:
+
+        monitor.emit(
+            "SPEC",
+            message=f"Extraction failed: {str(error)[:300]}"
+        )
+
+        return {
+            "status": "failed",
+            "error": str(error)[:300]
+        }
+
+
 def solve(task, model, env) -> None:
-    prompts = yaml.safe_load((Path(task.student_dir) / "prompts" / "agent.yaml").read_text())
-    agent = DefaultAgent(
-        model,
-        env,
-        system_template=prompts["system_template"],
-        instance_template=prompts["instance_template"],
-        step_limit=task.step_limit,
-        cost_limit=0,
-        output_path=task.trajectory_path,
-    )
-    agent.run(
-        project=task.project,
-        package=task.package,
-        summary=task.summary,
-        new_tests_dir=task.new_tests_dir,
-        max_tests=task.max_tests,
-        tools=task.tools,
-    )
+    monitor = LiveMonitor(task, model)
+
+    monitored_model = MonitoredModel(model, monitor)
+    monitored_env = MonitoredEnvironment(env, monitor)
+
+    monitor.start()
+
+    status = "Unknown"
+
+    try:
+
+        # Load original prompt
+        prompts = yaml.safe_load(
+            (Path(task.student_dir) / "prompts" / "agent.yaml").read_text()
+        )
+
+        # Extract specifications before the first model request
+        specification = run_spec_extract(
+            task,
+            monitored_env,
+            monitor
+        )
+
+        # Original DefaultAgent configuration
+        agent = DefaultAgent(
+            monitored_model,
+            monitored_env,
+            system_template=prompts["system_template"],
+            instance_template=prompts["instance_template"],
+            step_limit=task.step_limit,
+            cost_limit=0,
+            output_path=task.trajectory_path,
+        )
+
+        # Original execution loop
+        result = agent.run(
+            project=task.project,
+            package=task.package,
+            summary=task.summary,
+            new_tests_dir=task.new_tests_dir,
+            max_tests=task.max_tests,
+            tools=task.tools,
+
+            # Specification extraction additions
+            enable_spec_extract=ENABLE_SPEC_EXTRACT,
+            specification=json.dumps(
+                specification,
+                separators=(",", ":")
+            ),
+        )
+
+        if isinstance(result, dict):
+            status = result.get("exit_status", "Unknown")
+        else:
+            status = "Finished"
+
+    except BaseException as error:
+        status = type(error).__name__
+        raise
+
+    finally:
+        monitor.finish(status)
+        
