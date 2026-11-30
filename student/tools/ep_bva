@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+
+"""Algorithmic equivalence partitioning and boundary-value analysis."""
+
+import argparse
+import ast
+import json
+import math
+import re
+
+from pathlib import Path
+
+
+MAX_FILE_SIZE = 1_000_000
+MAX_COLLECTION_LENGTH = 64
+
+PUBLIC_METHODS = {
+    "__init__",
+    "__call__",
+    "__getitem__",
+    "__setitem__",
+    "__delitem__",
+    "__contains__",
+    "__len__",
+    "__iter__",
+}
+
+UNKNOWN = object()
+
+
+# ============================================================
+# General utilities
+# ============================================================
+
+def compact(value):
+    return json.dumps(
+        value,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        allow_nan=False
+    )
+
+
+def literal(node):
+    try:
+        value = ast.literal_eval(node)
+
+        if type(value) in (int, float, str, bool, type(None)):
+
+            if isinstance(value, float) and not math.isfinite(value):
+                return UNKNOWN
+
+            return value
+
+    except (ValueError, TypeError, SyntaxError, RecursionError):
+        pass
+
+    return UNKNOWN
+
+
+def unique(values):
+    result = []
+    seen = set()
+
+    for value in values:
+        key = compact(value)
+
+        if key not in seen:
+            seen.add(key)
+            result.append(value)
+
+    return result
+
+
+def numeric(value):
+    return type(value) in (int, float)
+
+
+def public(name):
+    return (
+        not name.startswith("_")
+        or name in PUBLIC_METHODS
+    )
+
+
+# ============================================================
+# Boundary-value generation
+# ============================================================
+
+def boundary_values(boundary):
+
+    if type(boundary) is int:
+        return [
+            boundary - 1,
+            boundary,
+            boundary + 1
+        ]
+
+    if type(boundary) is float:
+
+        values = [
+            math.nextafter(boundary, -math.inf),
+            boundary,
+            math.nextafter(boundary, math.inf)
+        ]
+
+        return [
+            value
+            for value in values
+            if math.isfinite(value)
+        ]
+
+    return []
+
+
+# ============================================================
+# Equivalence partition generation
+# ============================================================
+
+def numeric_partitions(boundary):
+
+    values = boundary_values(boundary)
+
+    result = []
+
+    for value in values:
+
+        if value < boundary:
+            partition = "below"
+
+        elif value > boundary:
+            partition = "above"
+
+        else:
+            partition = "equal"
+
+        result.append({
+            "partition": partition,
+            "value": value
+        })
+
+    return result
+
+
+def categorical_partitions(value):
+
+    if value is None:
+        return [
+            {
+                "partition": "none",
+                "value": None
+            },
+            {
+                "partition": "non_none_candidate",
+                "value": 0
+            }
+        ]
+
+    if type(value) is bool:
+        return [
+            {
+                "partition": "false",
+                "value": False
+            },
+            {
+                "partition": "true",
+                "value": True
+            }
+        ]
+
+    if type(value) is str:
+
+        alternative = (
+            "__other__"
+            if value != "__other__"
+            else "__alternative__"
+        )
+
+        return [
+            {
+                "partition": "matching",
+                "value": value
+            },
+            {
+                "partition": "nonmatching",
+                "value": alternative
+            }
+        ]
+
+    return []
+
+
+# ============================================================
+# Function parameter extraction
+# ============================================================
+
+def parameters(node):
+
+    args = node.args
+
+    positional = (
+        args.posonlyargs
+        + args.args
+    )
+
+    defaults = (
+        [None] * (
+            len(positional)
+            - len(args.defaults)
+        )
+        + args.defaults
+    )
+
+    pairs = (
+        list(zip(positional, defaults))
+        + list(zip(args.kwonlyargs, args.kw_defaults))
+    )
+
+    result = {}
+
+    for argument, default in pairs:
+
+        if argument.arg in {"self", "cls"}:
+            continue
+
+        value = literal(default)
+
+        result[argument.arg] = {
+            "annotation": (
+                ast.unparse(argument.annotation)
+                if argument.annotation is not None
+                else None
+            ),
+
+            "required": default is None,
+
+            "default_known": value is not UNKNOWN,
+
+            "default": (
+                value
+                if value is not UNKNOWN
+                else None
+            )
+        }
+
+    return result
+
+
+# ============================================================
+# Opportunity construction
+# ============================================================
+
+def opportunity(
+    kind,
+    node,
+    scenarios,
+    score,
+    note=""
+):
+
+    return {
+        "technique": kind,
+
+        "line": node.lineno,
+
+        "condition": ast.unparse(node)[:200],
+
+        "scenarios": scenarios,
+
+        "score": score,
+
+        "note": note,
+
+        "oracle_status": "independent_evidence_required"
+    }
+
+
+# ============================================================
+# Collection-length recognition
+# ============================================================
+
+def length_parameter(node, params):
+
+    if not isinstance(node, ast.Call):
+        return None
+
+    if not (
+        isinstance(node.func, ast.Name)
+        and node.func.id == "len"
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return None
+
+    argument = node.args[0]
+
+    if (
+        isinstance(argument, ast.Name)
+        and argument.id in params
+    ):
+        return argument.id
+
+    return None
+
+
+# ============================================================
+# Comparison analysis
+# ============================================================
+
+def analyze_pair(left, operator, right, node, params):
+
+    result = []
+
+    # --------------------------------------------------------
+    # Membership partitions: value in collection
+    # --------------------------------------------------------
+
+    if isinstance(operator, (ast.In, ast.NotIn)):
+
+        if (
+            isinstance(left, ast.Name)
+            and left.id in params
+            and isinstance(right, ast.Name)
+            and right.id in params
+            and left.id != right.id
+        ):
+
+            result.append(
+                opportunity(
+                    "membership_partition",
+                    node,
+                    [
+                        {
+                            "partition": "present",
+                            "inputs": {
+                                left.id: 1,
+                                right.id: [1, 2]
+                            }
+                        },
+                        {
+                            "partition": "absent",
+                            "inputs": {
+                                left.id: 3,
+                                right.id: [1, 2]
+                            }
+                        },
+                        {
+                            "partition": "empty",
+                            "inputs": {
+                                left.id: 1,
+                                right.id: []
+                            }
+                        }
+                    ],
+                    score=8,
+                    note=(
+                        "Illustrative list inputs; verify "
+                        "supported argument types."
+                    )
+                )
+            )
+
+        return result
+
+    # --------------------------------------------------------
+    # Collection-length boundaries
+    # --------------------------------------------------------
+
+    for collection, constant in (
+        (left, right),
+        (right, left)
+    ):
+
+        name = length_parameter(collection, params)
+
+        boundary = literal(constant)
+
+        if (
+            name
+            and type(boundary) is int
+            and 0 <= boundary <= MAX_COLLECTION_LENGTH
+        ):
+
+            scenarios = []
+
+            for candidate in boundary_values(boundary):
+
+                if not 0 <= candidate <= MAX_COLLECTION_LENGTH:
+                    continue
+
+                scenarios.append({
+                    "partition": (
+                        "below"
+                        if candidate < boundary
+                        else "above"
+                        if candidate > boundary
+                        else "equal"
+                    ),
+
+                    "inputs": {
+                        name: {
+                            "length": candidate
+                        }
+                    }
+                })
+
+            result.append(
+                opportunity(
+                    "collection_length_boundary",
+                    node,
+                    scenarios,
+                    score=10,
+                    note=(
+                        "Length is concrete; construct a "
+                        "collection using a supported type."
+                    )
+                )
+            )
+
+            return result
+
+    # --------------------------------------------------------
+    # Direct numeric or categorical comparisons
+    # --------------------------------------------------------
+
+    for variable, constant in (
+        (left, right),
+        (right, left)
+    ):
+
+        if not (
+            isinstance(variable, ast.Name)
+            and variable.id in params
+        ):
+            continue
+
+        value = literal(constant)
+
+        if value is UNKNOWN:
+            continue
+
+        if numeric(value) and isinstance(
+            operator,
+            (
+                ast.Lt,
+                ast.LtE,
+                ast.Gt,
+                ast.GtE,
+                ast.Eq,
+                ast.NotEq
+            )
+        ):
+
+            scenarios = [
+                {
+                    "partition": item["partition"],
+
+                    "inputs": {
+                        variable.id: item["value"]
+                    }
+                }
+                for item in numeric_partitions(value)
+            ]
+
+            result.append(
+                opportunity(
+                    "numeric_boundary",
+                    node,
+                    scenarios,
+                    score=10
+                )
+            )
+
+        elif isinstance(
+            operator,
+            (
+                ast.Eq,
+                ast.NotEq,
+                ast.Is,
+                ast.IsNot
+            )
+        ):
+
+            scenarios = [
+                {
+                    "partition": item["partition"],
+
+                    "inputs": {
+                        variable.id: item["value"]
+                    }
+                }
+                for item in categorical_partitions(value)
+            ]
+
+            if scenarios:
+
+                result.append(
+                    opportunity(
+                        "categorical_partition",
+                        node,
+                        scenarios,
+                        score=7
+                    )
+                )
+
+        if result:
+            return result
+
+    # --------------------------------------------------------
+    # Relative boundaries between parameters
+    # --------------------------------------------------------
+
+    if (
+        isinstance(left, ast.Name)
+        and isinstance(right, ast.Name)
+        and left.id in params
+        and right.id in params
+        and left.id != right.id
+        and isinstance(
+            operator,
+            (
+                ast.Lt,
+                ast.LtE,
+                ast.Gt,
+                ast.GtE,
+                ast.Eq,
+                ast.NotEq
+            )
+        )
+    ):
+
+        right_info = params[right.id]
+
+        anchor = (
+            right_info["default"]
+            if numeric(right_info["default"])
+            else 10.0
+            if right_info["annotation"] == "float"
+            else 10
+        )
+
+        scenarios = [
+            {
+                "partition": item["partition"],
+
+                "inputs": {
+                    left.id: item["value"],
+                    right.id: anchor
+                }
+            }
+            for item in numeric_partitions(anchor)
+        ]
+
+        result.append(
+            opportunity(
+                "relative_boundary",
+                node,
+                scenarios,
+                score=9,
+                note=(
+                    "Numeric candidate assignment; verify "
+                    "types and any additional constraints."
+                )
+            )
+        )
+
+    # --------------------------------------------------------
+    # State-dependent boundaries
+    # --------------------------------------------------------
+
+    if not result:
+
+        for variable, reference in (
+            (left, right),
+            (right, left)
+        ):
+
+            if (
+                isinstance(variable, ast.Name)
+                and variable.id in params
+                and isinstance(
+                    reference,
+                    (ast.Attribute, ast.Call, ast.BinOp)
+                )
+                and isinstance(
+                    operator,
+                    (
+                        ast.Lt,
+                        ast.LtE,
+                        ast.Gt,
+                        ast.GtE,
+                        ast.Eq,
+                        ast.NotEq
+                    )
+                )
+            ):
+
+                result.append(
+                    opportunity(
+                        "state_dependent_boundary",
+                        node,
+                        [
+                            {
+                                "partition": "below",
+                                "parameter": variable.id,
+                                "relative_offset": -1
+                            },
+                            {
+                                "partition": "equal",
+                                "parameter": variable.id,
+                                "relative_offset": 0
+                            },
+                            {
+                                "partition": "above",
+                                "parameter": variable.id,
+                                "relative_offset": 1
+                            }
+                        ],
+                        score=8,
+                        note=(
+                            "Boundary expression: "
+                            + ast.unparse(reference)[:100]
+                            + ". Establish a controllable "
+                            "numeric state before testing."
+                        )
+                    )
+                )
+
+                break
+
+    return result
+
+
+# ============================================================
+# Function analysis
+# ============================================================
+
+def analyze_function(node, target, file):
+
+    params = parameters(node)
+
+    opportunities = []
+
+    # Traverse the current function without accidentally
+    # attributing nested function conditions to its parameters.
+    stack = list(reversed(node.body))
+
+    while stack:
+
+        child = stack.pop()
+
+        if isinstance(
+            child,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+                ast.Lambda
+            )
+        ):
+            continue
+
+        if isinstance(child, ast.Compare):
+
+            left = child.left
+
+            for operator, right in zip(
+                child.ops,
+                child.comparators
+            ):
+
+                opportunities.extend(
+                    analyze_pair(
+                        left,
+                        operator,
+                        right,
+                        child,
+                        params
+                    )
+                )
+
+                left = right
+
+        stack.extend(
+            reversed(list(ast.iter_child_nodes(child)))
+        )
+
+    # --------------------------------------------------------
+    # Generate optional argument and boolean partitions.
+    # --------------------------------------------------------
+
+    for name, info in params.items():
+
+        if info["default_known"]:
+
+            opportunities.append({
+                "technique": "optional_argument_partition",
+
+                "line": node.lineno,
+
+                "condition": name,
+
+                "scenarios": [
+                    {
+                        "partition": "omitted",
+                        "omit": [name]
+                    },
+                    {
+                        "partition": "explicit",
+                        "inputs": {
+                            name: info["default"]
+                        }
+                    }
+                ],
+
+                "score": 4,
+
+                "note": (
+                    "Source default is an observation, "
+                    "not the expected default."
+                ),
+
+                "oracle_status":
+                    "independent_evidence_required"
+            })
+
+        if (
+            info["annotation"] == "bool"
+            or type(info["default"]) is bool
+        ):
+
+            opportunities.append({
+                "technique": "boolean_partition",
+
+                "line": node.lineno,
+
+                "condition": name,
+
+                "scenarios": [
+                    {
+                        "partition": "false",
+                        "inputs": {name: False}
+                    },
+                    {
+                        "partition": "true",
+                        "inputs": {name: True}
+                    }
+                ],
+
+                "score": 5,
+
+                "oracle_status":
+                    "independent_evidence_required"
+            })
+
+    opportunities = unique(opportunities)
+
+    opportunities.sort(
+        key=lambda item: (
+            -item["score"],
+            item["line"]
+        )
+    )
+
+    return {
+        "target": target,
+        "file": file,
+        "line": node.lineno,
+        "parameters": params,
+        "opportunities": opportunities
+    }
+
+
+# ============================================================
+# Package discovery
+# ============================================================
+
+def analyze_package(package, root=None):
+
+    root = Path(root or Path.cwd()).resolve()
+
+    if not re.fullmatch(
+        r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*",
+        package
+    ):
+        raise ValueError("Invalid package name")
+
+    path = root.joinpath(*package.split("."))
+
+    if not path.exists():
+        path = path.with_suffix(".py")
+
+    if (
+        not path.exists()
+        or not path.resolve().is_relative_to(root)
+    ):
+        raise ValueError(
+            "Package not found inside workspace"
+        )
+
+    files = (
+        [path]
+        if path.is_file()
+        else sorted(path.rglob("*.py"))
+    )
+
+    targets = []
+    errors = []
+    analyzed_files = 0
+
+    for file in files:
+
+        try:
+
+            if (
+                not file.is_file()
+                or file.is_symlink()
+                or not file.resolve().is_relative_to(root)
+                or file.stat().st_size > MAX_FILE_SIZE
+            ):
+                continue
+
+            tree = ast.parse(
+                file.read_text(
+                    encoding="utf-8",
+                    errors="replace"
+                )
+            )
+
+            relative = file.relative_to(root)
+
+            parts = list(
+                relative.with_suffix("").parts
+            )
+
+            if parts[-1] == "__init__":
+                parts.pop()
+
+            module = ".".join(parts)
+
+            analyzed_files += 1
+
+            for node in tree.body:
+
+                if isinstance(
+                    node,
+                    (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and public(node.name):
+
+                    targets.append(
+                        analyze_function(
+                            node,
+                            f"{module}.{node.name}",
+                            relative.as_posix()
+                        )
+                    )
+
+                elif isinstance(node, ast.ClassDef):
+
+                    if not public(node.name):
+                        continue
+
+                    for method in node.body:
+
+                        if isinstance(
+                            method,
+                            (ast.FunctionDef, ast.AsyncFunctionDef)
+                        ) and public(method.name):
+
+                            targets.append(
+                                analyze_function(
+                                    method,
+                                    f"{module}.{node.name}.{method.name}",
+                                    relative.as_posix()
+                                )
+                            )
+
+        except (OSError, SyntaxError, ValueError) as error:
+
+            errors.append({
+                "file": file.relative_to(root).as_posix(),
+                "error": str(error)[:200]
+            })
+
+    return {
+        "package": package,
+
+        "source_files": analyzed_files,
+
+        "total_targets": len(targets),
+
+        "total_opportunities": sum(
+            len(target["opportunities"])
+            for target in targets
+        ),
+
+        "total_scenarios": sum(
+            len(item["scenarios"])
+            for target in targets
+            for item in target["opportunities"]
+        ),
+
+        "errors": errors,
+
+        "targets": targets
+    }
+
+
+# ============================================================
+# Diverse opportunity selection
+# ============================================================
+
+def summarize(report, top=8, max_chars=4000):
+
+    summary = {
+        "package": report["package"],
+
+        "source_files": report["source_files"],
+
+        "total_targets": report["total_targets"],
+
+        "total_opportunities": report["total_opportunities"],
+
+        "total_scenarios": report["total_scenarios"],
+
+        "error_count": len(report["errors"]),
+
+        "opportunities": []
+    }
+
+    ranked_targets = sorted(
+        report["targets"],
+        key=lambda target: (
+            -max(
+                (
+                    item["score"]
+                    for item in target["opportunities"]
+                ),
+                default=0
+            ),
+            target["target"]
+        )
+    )
+
+    # Round-robin selection: prefer distinct APIs before
+    # selecting additional opportunities from the same API.
+    depth = 0
+
+    while len(summary["opportunities"]) < top:
+
+        found = False
+
+        for target in ranked_targets:
+
+            if depth >= len(target["opportunities"]):
+                continue
+
+            found = True
+
+            item = {
+                "target": target["target"],
+                "file": target["file"],
+                **target["opportunities"][depth]
+            }
+
+            candidate = {
+                **summary,
+
+                "opportunities": (
+                    summary["opportunities"] + [item]
+                )
+            }
+
+            if len(compact(candidate)) + 50 <= max_chars:
+
+                summary = candidate
+
+            if len(summary["opportunities"]) >= top:
+                break
+
+        if not found:
+            break
+
+        depth += 1
+
+    summary["returned_opportunities"] = len(
+        summary["opportunities"]
+    )
+
+    return summary
+
+
+# ============================================================
+# Command-line interface
+# ============================================================
+
+def main():
+
+    parser = argparse.ArgumentParser(
+        description=__doc__
+    )
+
+    parser.add_argument("package")
+
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=8
+    )
+
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=4000
+    )
+
+    parser.add_argument(
+        "--target",
+        help="Inspect a specific function or method"
+    )
+
+    args = parser.parse_args()
+
+    if args.top < 1 or args.max_chars < 500:
+        parser.error("Invalid output limits")
+
+    report = analyze_package(args.package)
+
+    if args.target:
+
+        matches = [
+            target
+
+            for target in report["targets"]
+
+            if (
+                target["target"] == args.target
+
+                or target["target"].endswith(
+                    "." + args.target
+                )
+            )
+        ]
+
+        print(compact({
+            "matches": matches
+        }))
+
+    else:
+
+        print(
+            compact(
+                summarize(
+                    report,
+                    args.top,
+                    args.max_chars
+                )
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()

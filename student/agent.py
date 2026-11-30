@@ -30,6 +30,9 @@ ENABLE_SPEC_EXTRACT = True
 SPEC_TOP = 10
 SPEC_MAX_CHARS = 4500
 
+ENABLE_EP_BVA = True
+EP_BVA_TOP = 8
+EP_BVA_MAX_CHARS = 4000
 
 # Load monitoring module
 monitor_path = Path(__file__).with_name("monitor.py")
@@ -99,6 +102,66 @@ def run_spec_extract(task, env, monitor):
         }
 
 
+# Algorithmic equivalence partitioning and BVA
+def run_ep_bva(task, env, monitor):
+
+    if not ENABLE_EP_BVA:
+        return {"status": "disabled"}
+
+    monitor.emit(
+        "EP_BVA",
+        message="Generating boundary and partition inputs..."
+    )
+
+    command = (
+        f"ep_bva {shlex.quote(task.package)} "
+        f"--top {EP_BVA_TOP} "
+        f"--max-chars {EP_BVA_MAX_CHARS}"
+    )
+
+    try:
+
+        result = env.execute({
+            "command": command
+        })
+
+        if result.get("returncode") != 0:
+            raise RuntimeError(
+                result.get("output", "")
+            )
+
+        report = json.loads(
+            result["output"]
+        )
+
+        monitor.emit(
+            "EP_BVA",
+            message=(
+                f"Targets={report['total_targets']} | "
+                f"Opportunities={report['total_opportunities']} | "
+                f"Scenarios={report['total_scenarios']} | "
+                f"Returned={report['returned_opportunities']}"
+            )
+        )
+
+        return {
+            "status": "success",
+            **report
+        }
+
+    except Exception as error:
+
+        monitor.emit(
+            "EP_BVA",
+            message=f"Analysis failed: {str(error)[:300]}"
+        )
+
+        return {
+            "status": "failed",
+            "error": str(error)[:300]
+        }
+    
+
 def solve(task, model, env) -> None:
     monitor = LiveMonitor(task, model)
 
@@ -118,6 +181,13 @@ def solve(task, model, env) -> None:
 
         # Extract specifications before the first model request
         specification = run_spec_extract(
+            task,
+            monitored_env,
+            monitor
+        )
+
+        # Generate algorithmic testing inputs
+        ep_bva_report = run_ep_bva(
             task,
             monitored_env,
             monitor
@@ -147,6 +217,13 @@ def solve(task, model, env) -> None:
             enable_spec_extract=ENABLE_SPEC_EXTRACT,
             specification=json.dumps(
                 specification,
+                separators=(",", ":")
+            ),
+
+            # Algorithmic EP/BVA
+            enable_ep_bva=ENABLE_EP_BVA,
+            ep_bva_report=json.dumps(
+                ep_bva_report,
                 separators=(",", ":")
             ),
         )
