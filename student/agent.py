@@ -49,6 +49,25 @@ LiveMonitor = monitor_module.LiveMonitor
 MonitoredModel = monitor_module.MonitoredModel
 MonitoredEnvironment = monitor_module.MonitoredEnvironment
 
+# Load context management component
+context_path = Path(__file__).with_name(
+    "context_manager.py"
+)
+
+context_spec = importlib.util.spec_from_file_location(
+    "student_context_manager",
+    context_path
+)
+
+context_module = importlib.util.module_from_spec(
+    context_spec
+)
+
+context_spec.loader.exec_module(context_module)
+
+ContextManagedModel = (
+    context_module.ContextManagedModel
+)
 
 # Deterministic specification extraction
 def run_spec_extract(task, env, monitor):
@@ -165,7 +184,10 @@ def run_ep_bva(task, env, monitor):
 def solve(task, model, env) -> None:
     monitor = LiveMonitor(task, model)
 
-    monitored_model = MonitoredModel(model, monitor)
+    # Compact context before every official model request.
+    managed_model = ContextManagedModel(model)
+
+    monitored_model = MonitoredModel(managed_model, monitor)
     monitored_env = MonitoredEnvironment(env, monitor)
 
     monitor.start()
